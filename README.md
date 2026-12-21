@@ -63,7 +63,7 @@ Design notes:
 - **XAML error reporting** — parse/type errors appear at the bottom of the preview pane; the last good frame stays visible (dimmed) and recovers automatically once fixed.
 - **Restart** — a **Restart** button in the preview pane and a toolbar button above the text editor (plus the **Avalonia: Restart Preview** command) force a fresh `dotnet build` and restart the previewer (use it after changing C# code, resources or NuGet packages).
 - **Avalonia: New Project…** — creates a project inside the currently open folder with the official `dotnet new` templates (`avalonia.mvvm`, `avalonia.app`, `avalonia.xplat`) and opens it in a new window.
-- **New-file templates** — OpenIDEA already ships Avalonia User Control / Templated Control / Window / Resource Dictionary / Styles / Converter entries under **Add › File**; this plugin does not duplicate them.
+- **New-file templates** — seven Avalonia entries (User Control, Templated Control, Window, Resource Dictionary, Styles, Converter, Multi Converter) are contributed to **Add › File**. The `.axaml` view templates ask for the namespace to write into `x:Class`; C# converter templates infer the namespace from the nearest `.csproj`.
 - Follows the IDE light/dark theme via the `--openidea-*` CSS variables.
 
 ## Requirements

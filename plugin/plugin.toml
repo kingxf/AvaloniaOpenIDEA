@@ -2,7 +2,7 @@ id = "kingxf.avalonia"
 name = "Avalonia UI"
 version = "0.1.0"
 description = """
-Develop Avalonia applications inside OpenIDEA: create projects from the official Avalonia templates and preview any `.axaml` file live, side by side with your code.
+Develop Avalonia applications inside OpenIDEA: create projects from the official Avalonia templates, add Avalonia files from the New menu, and preview any `.axaml` file live, side by side with your code.
 
 **Preview**: opening an `.axaml` file shows the **Avalonia Preview** beside the text editor automatically. Use the layout switch in the tab strip to choose Editor Only, Editor and Avalonia Preview, or Avalonia Preview Only. The **Avalonia Preview** tool window is also available from the right side bar. Every change is sent to Avalonia's own designer previewer (`Avalonia.Designer.HostApp` from your project's NuGet packages), so the picture you see is rendered by the same engine and version your app uses. XAML errors are shown in the preview pane without leaving the editor.
 
@@ -62,3 +62,48 @@ web = "web/index.html"
 menu = "customEditor.toolbar"
 view = "preview-editor"
 command = "restart-preview"
+
+# Avalonia file templates contributed to the IDE's Add > File menu.
+[[contributes.fileTemplates]]
+id = "avalonia-user-control"
+name = "Avalonia User Control"
+extension = "axaml"
+path = "templates/user-control.axaml"
+variables = [{ name = "NAMESPACE", prompt = "Namespace for x:Class (e.g. MyApp.Views)" }]
+
+[[contributes.fileTemplates]]
+id = "avalonia-templated-control"
+name = "Avalonia Templated Control"
+extension = "cs"
+path = "templates/templated-control.cs"
+
+[[contributes.fileTemplates]]
+id = "avalonia-window"
+name = "Avalonia Window"
+extension = "axaml"
+path = "templates/window.axaml"
+variables = [{ name = "NAMESPACE", prompt = "Namespace for x:Class (e.g. MyApp.Views)" }]
+
+[[contributes.fileTemplates]]
+id = "avalonia-resource-dictionary"
+name = "Avalonia Resource Dictionary"
+extension = "axaml"
+path = "templates/resource-dictionary.axaml"
+
+[[contributes.fileTemplates]]
+id = "avalonia-styles"
+name = "Avalonia Styles"
+extension = "axaml"
+path = "templates/styles.axaml"
+
+[[contributes.fileTemplates]]
+id = "avalonia-converter"
+name = "Avalonia Converter"
+extension = "cs"
+path = "templates/converter.cs"
+
+[[contributes.fileTemplates]]
+id = "avalonia-multi-converter"
+name = "Avalonia Multi Converter"
+extension = "cs"
+path = "templates/multi-converter.cs"

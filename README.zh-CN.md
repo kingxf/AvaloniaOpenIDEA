@@ -61,7 +61,7 @@
 - **XAML 错误提示**：语法/类型错误直接显示在预览面板底部，保留上一帧画面并变暗；修正后自动恢复。
 - **Restart**：预览面板里的 **Restart** 按钮、文本编辑器上方工具栏的按钮，以及 **Avalonia: Restart Preview** 命令都会强制重新 `dotnet build` 并重启预览器（修改 C# 代码、资源或 NuGet 包后使用）。
 - **Avalonia: New Project…** 命令：在当前打开的文件夹里用官方 `dotnet new` 模板创建项目（`avalonia.mvvm` / `avalonia.app` / `avalonia.xplat`），并在新窗口打开。
-- **新建文件模板**：OpenIDEA 已在「添加 › 文件」中内置 Avalonia User Control / Templated Control / Window / Resource Dictionary / Styles / Converter 等模板，本插件不重复添加。
+- **新建文件模板**：插件向「添加 › 文件」贡献 7 个 Avalonia 模板（User Control、Templated Control、Window、Resource Dictionary、Styles、Converter、Multi Converter）。`.axaml` 视图模板会询问写入 `x:Class` 的命名空间；C# 转换器模板会根据最近的 `.csproj` 自动推断命名空间。
 - 界面跟随 IDE 的明暗主题（使用 `--openidea-*` CSS 变量）。
 
 ## 环境要求

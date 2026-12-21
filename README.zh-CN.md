@@ -27,12 +27,13 @@
 
 ```
 ┌────────────────────────── OpenIDEA 窗口 ──────────────────────────┐
-│  .axaml 文本编辑器（正常编辑，未保存的内容也会被预览）             │
-│                                                                   │
-│  "Avalonia Preview" 工具窗口（web/index.html，沙箱 iframe）        │
+│  .axaml 编辑器标签页，左右分屏：                                   │
+│    左 = 普通文本编辑器（未保存的内容也会被预览）                   │
+│    右 = "Avalonia Preview" 自定义编辑器（web/index.html）          │
+│  同一个页面也可作为右侧的 "Avalonia Preview" 工具窗口使用。        │
 │        │ 每 ~220ms 发送 openidea.postMessage({"op":"poll"})        │
 │        ▼                                                          │
-│  Rust 插件 (WASM) —— 读取当前 .axaml、执行 dotnet build、管理进程   │
+│  Rust 插件 (WASM) —— 读取编辑器里的 .axaml、执行 dotnet build、管理进程 │
 │        │ stdin: {"op":"update","xaml":...}                        │
 │        ▼                                                          │
 │  AvaloniaPreviewBridge.dll（内嵌在插件里，首次使用时释放到插件私有目录）│
@@ -49,13 +50,15 @@
 - OpenIDEA 的 Wasm 沙箱**没有原始 TCP socket**，所以由 .NET 桥接程序负责监听端口、说 BSON 协议；插件只通过 stdin/stdout 的 JSON 行与它通信。
 - 预览器通过 MSBuild 属性 `AvaloniaPreviewerNetCoreToolPath` 从项目自身解析，版本天然与项目一致，插件不需要额外分发预览器。
 - 页面采用轮询（每 ~220ms 一次 `poll`）而不是后台推送，是因为插件 API 1.x 是同步模型，没有后台线程主动调用 UI 的通道；轮询同时起到保活插件实例的作用。
+- 回复按视图 ID 路由：分屏编辑器是 `preview-editor`，工具窗口是 `preview`。一帧只发给每个已挂载的视图一次；页面刚加载时通过 `hello` 立即重发最新画面。
 - 预览是「无窗口」的：HostApp 把渲染结果以帧数据发回，不弹出任何窗口，也不依赖可见桌面。
 
 ## 功能
 
-- **Avalonia Preview 工具窗口**：打开任意 `.axaml` 文件后自动构建项目并启动预览；继续编辑时实时刷新（包含未保存的修改）。
+- **默认左右分屏预览**：打开任意 `.axaml` 文件时，标签页自动分成两半——一边是文本编辑器，一边是实时预览。标签栏提供 **Editor Only** / **Editor and Avalonia Preview** / **Avalonia Preview Only** 三个切换按钮，中间分隔条可以拖动。未保存的 XAML 也会随输入刷新。
+- **Avalonia Preview 工具窗口**：同一个页面也挂在右侧工具栏的工具窗口里；**Avalonia: Preview Current XAML** 命令会打开它。
 - **XAML 错误提示**：语法/类型错误直接显示在预览面板底部，保留上一帧画面并变暗；修正后自动恢复。
-- **Restart**：强制重新 `dotnet build` 并重启预览器（修改 C# 代码、资源或 NuGet 包后使用）。
+- **Restart**：预览面板里的 **Restart** 按钮、文本编辑器上方工具栏的按钮，以及 **Avalonia: Restart Preview** 命令都会强制重新 `dotnet build` 并重启预览器（修改 C# 代码、资源或 NuGet 包后使用）。
 - **Avalonia: New Project…** 命令：在当前打开的文件夹里用官方 `dotnet new` 模板创建项目（`avalonia.mvvm` / `avalonia.app` / `avalonia.xplat`），并在新窗口打开。
 - 界面跟随 IDE 的明暗主题（使用 `--openidea-*` CSS 变量）。
 
@@ -96,9 +99,16 @@ openidea-plugin link
 ### 预览页面
 
 1. 用 OpenIDEA 打开 Avalonia 项目文件夹（确保 `dotnet restore` 能成功，或先构建一次）。
-2. 打开任意 `.axaml` 文件。
-3. 从查找操作（`Ctrl+Shift+A` / `⌘⇧A`）运行 **Avalonia: Preview Current XAML**，或在右侧工具栏点 Avalonia 图标打开 **Avalonia Preview** 工具窗口。
-4. 首次运行会执行 `dotnet build`（几秒到几十秒），随后启动预览器并显示画面；之后编辑 XAML 会自动刷新。
+2. 打开任意 `.axaml` 文件——预览会自动出现在代码旁边。
+3. 首次打开会执行 `dotnet build`（几秒到几十秒），随后启动预览器并显示画面；之后编辑 XAML 会自动刷新。
+4. 用标签栏的布局按钮可以隐藏编辑器或预览，也可以拖动分隔条。如果想用独立面板，从查找操作（`Ctrl+Shift+A` / `⌘⇧A`）运行 **Avalonia: Preview Current XAML**，或点击右侧工具栏的 **Avalonia Preview** 图标。
+
+### 常见问题
+
+- **完全没有预览 / 提示 "plugin is waiting for your permission"**：链接或安装插件后，打开 **Settings › Plugins › Avalonia UI › Review Permissions…** 点 **Allow**，然后重新加载窗口。能力未授权前插件代码（包括预览）不会运行。
+- **提示 "No .csproj file contains …"**：请把包含 Avalonia `.csproj` 的文件夹作为项目根目录打开，而不是上层未索引到它的目录。
+- **提示 "does not look like an Avalonia project"**：请引用 `Avalonia` NuGet 包并还原项目；预览器路径来自该包的 MSBuild 属性。
+- **`.axaml` 里跳转到定义 / 补全不工作**：这不是本插件提供的功能。OpenIDEA 通过内置的 `axsg-lsp` 语言服务器提供 XAML 语言功能。请确认项目可信且已还原，然后重启 OpenIDEA；若日志中 `axsg-lsp` 一直未显示初始化完成，请查看语言服务器输出。
 
 ### 新建项目
 
@@ -156,7 +166,7 @@ cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.62 i
 ```
 AvaloniaOpenIDEA/
 ├─ plugin/                     # OpenIDEA 插件（Rust → wasm32-wasip2）
-│  ├─ plugin.toml              # 清单：ID、权限、命令、工具窗口
+│  ├─ plugin.toml              # 清单：ID、权限、命令、工具窗口、自定义编辑器
 │  ├─ Cargo.toml / Cargo.lock
 │  ├─ src/lib.rs               # 插件逻辑（预览会话、轮询、项目脚手架）
 │  ├─ web/index.html           # 预览面板页面（单文件，无外部依赖）
@@ -177,7 +187,7 @@ AvaloniaOpenIDEA/
 - **仅在 Windows + Avalonia 12.2.2 上实测。** 桥接程序引用 `Avalonia.Remote.Protocol 12.2.2`；Avalonia 11.x 协议大体相同但未验证，如果旧版本握手失败，把 `bridge/AvaloniaPreviewBridge.csproj` 里的 `Avalonia.Remote.Protocol` 版本改成与项目一致后重新发布桥接程序即可。
 - 预览视口由 HostApp 按 XAML 的 `d:DesignWidth` / `d:DesignHeight` 或默认 800×450 决定，不支持拖动改尺寸，只有 Fit / 100% 缩放切换。
 - 只有静态画面，不支持在预览里点击、输入交互。
-- 只实现了工具窗口；AvaloniaRider 的接管 `.axaml` 编辑器（分屏/标签页预览）、主题切换、可运行程序集选择、Debug 预览器、多窗口预览等功能尚未实现。
+- 分屏预览会匹配所有 `*.axaml` 文件，包括同一目录下的非 Avalonia XAML 文件；这类文件会显示「找不到所属 Avalonia `.csproj`」的错误。AvaloniaRider 的主题切换、可运行程序集选择、Debug 预览器、可交互预览等功能尚未实现。
 - 修改 C# 代码后需点 **Restart**（或运行 **Avalonia: Restart Preview**）重新构建；纯 XAML 修改无需重启。
 - 首次预览时的 `dotnet build` 在一次插件调用里同步执行，受 60 秒任务时限约束；特别大的项目首次还原可能超时，先在终端里 `dotnet build` 一次即可。
 

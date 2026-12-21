@@ -27,12 +27,13 @@ There is one important opening, though: **Avalonia's previewer is a standalone .
 
 ```
 ┌────────────────────────── OpenIDEA window ──────────────────────────┐
-│  .axaml text editor (normal editing; unsaved text is previewed too) │
-│                                                                     │
-│  "Avalonia Preview" tool window (web/index.html, sandboxed iframe)  │
+│  .axaml editor tab, split in two:                                   │
+│    left  = the normal text editor (unsaved text is previewed too)   │
+│    right = "Avalonia Preview" custom editor (web/index.html)        │
+│  The same page also runs in the "Avalonia Preview" tool window.     │
 │        │ openidea.postMessage({"op":"poll"}) every ~220 ms          │
 │        ▼                                                            │
-│  Rust plugin (WASM) — reads the active .axaml, runs dotnet build,   │
+│  Rust plugin (WASM) — reads the editor's .axaml, runs dotnet build, │
 │                      owns the bridge process                        │
 │        │ stdin: {"op":"update","xaml":...}                          │
 │        ▼                                                            │
@@ -51,13 +52,15 @@ Design notes:
 - The OpenIDEA Wasm sandbox has **no raw TCP sockets**, so the .NET bridge owns the TCP listener and speaks BSON; the plugin only exchanges JSON lines over stdin/stdout with it.
 - The previewer is resolved from the project itself via the MSBuild property `AvaloniaPreviewerNetCoreToolPath`, so it always matches the Avalonia version of the project — nothing extra to ship.
 - The web page polls the plugin (`poll` every ~220 ms) instead of waiting for server push: plugin API 1.x is synchronous and has no background-to-UI push channel. Polling also keeps the plugin instance alive while the preview is open.
+- Replies are routed by view id: the split editor is `preview-editor` and the tool window is `preview`. A frame is delivered to each mounted view once, and `hello` re-sends the latest frame to a page that just reloaded.
 - Rendering is windowless: HostApp sends frame buffers back; no window is shown and no visible desktop is required.
 
 ## Features
 
-- **Avalonia Preview tool window** — open any `.axaml` file and the plugin builds the project and starts the preview; keep typing and the preview refreshes live, including unsaved changes.
+- **Side-by-side preview by default** — opening any `.axaml` file splits the tab: the text editor on one side, the live Avalonia preview on the other. The tab strip has **Editor Only** / **Editor and Avalonia Preview** / **Avalonia Preview Only** buttons, and the divider can be dragged. Unsaved XAML is previewed as you type.
+- **Avalonia Preview tool window** — the same page is also available as a tool window on the right stripe, and the **Avalonia: Preview Current XAML** command reveals it.
 - **XAML error reporting** — parse/type errors appear at the bottom of the preview pane; the last good frame stays visible (dimmed) and recovers automatically once fixed.
-- **Restart** — forces a fresh `dotnet build` and restarts the previewer (use it after changing C# code, resources or NuGet packages).
+- **Restart** — a **Restart** button in the preview pane and a toolbar button above the text editor (plus the **Avalonia: Restart Preview** command) force a fresh `dotnet build` and restart the previewer (use it after changing C# code, resources or NuGet packages).
 - **Avalonia: New Project…** — creates a project inside the currently open folder with the official `dotnet new` templates (`avalonia.mvvm`, `avalonia.app`, `avalonia.xplat`) and opens it in a new window.
 - Follows the IDE light/dark theme via the `--openidea-*` CSS variables.
 
@@ -98,9 +101,16 @@ Open **Settings › Plugins**, find **Avalonia UI** under *Linked for developmen
 ### Preview a page
 
 1. Open an Avalonia project folder in OpenIDEA (make sure `dotnet restore` succeeds, or build once).
-2. Open any `.axaml` file.
-3. Run **Avalonia: Preview Current XAML** from Find Action (`Ctrl+Shift+A` / `⌘⇧A`), or open the **Avalonia Preview** tool window from the right stripe.
-4. The first run executes `dotnet build` (seconds to tens of seconds), then starts the previewer and shows the rendered page. Edit the XAML and it refreshes automatically.
+2. Open any `.axaml` file — the preview appears beside the code automatically.
+3. The first run executes `dotnet build` (seconds to tens of seconds), then starts the previewer and shows the rendered page. Edit the XAML and it refreshes automatically.
+4. Use the layout buttons in the tab strip to hide the editor or the preview, or drag the divider. To use a separate pane instead, run **Avalonia: Preview Current XAML** from Find Action (`Ctrl+Shift+A` / `⌘⇧A`) or click the **Avalonia Preview** icon on the right stripe.
+
+### Troubleshooting
+
+- **No preview at all / "plugin is waiting for your permission"**: after linking or installing, open **Settings › Plugins › Avalonia UI › Review Permissions…** and click **Allow**, then reload the window. Until the capabilities are granted, plugin code (including the preview) does not run.
+- **"No .csproj file contains …"**: open the folder that contains the Avalonia `.csproj` as the project root, not a parent solution folder that does not index it.
+- **"does not look like an Avalonia project"**: reference the `Avalonia` NuGet package and restore the project; the previewer path comes from an MSBuild property of that package.
+- **Go to definition / completion inside `.axaml` does not work**: that is not provided by this plugin. OpenIDEA supplies XAML language features through its bundled `axsg-lsp` language server. Check that the project is trusted and restored, then restart OpenIDEA and look at the language-server output if `axsg-lsp` never reports "initialized".
 
 ### Create a project
 
@@ -158,7 +168,7 @@ The repository already contains the built `plugin/bridge-bin/*` files and `plugi
 ```
 AvaloniaOpenIDEA/
 ├─ plugin/                     # OpenIDEA plugin (Rust → wasm32-wasip2)
-│  ├─ plugin.toml              # manifest: id, permissions, commands, tool window
+│  ├─ plugin.toml              # manifest: id, permissions, commands, view, custom editor
 │  ├─ Cargo.toml / Cargo.lock
 │  ├─ src/lib.rs               # plugin logic (preview session, polling, scaffolding)
 │  ├─ web/index.html           # preview pane page (single file, no external deps)
@@ -179,7 +189,7 @@ AvaloniaOpenIDEA/
 - **Tested with Avalonia 12.2.2 on Windows only.** The bridge references `Avalonia.Remote.Protocol 12.2.2`. Avalonia 11.x uses a very similar protocol but has not been verified; if the handshake fails on an older version, change the `Avalonia.Remote.Protocol` version in `bridge/AvaloniaPreviewBridge.csproj` to match the project and rebuild the bridge.
 - The preview viewport is chosen by HostApp from the XAML (`d:DesignWidth` / `d:DesignHeight`, default 800×450). Dragging to resize is not supported; only Fit / 100% zoom.
 - Static frames only: clicking and typing inside the preview are not supported.
-- Only a tool window is provided. AvaloniaRider features such as taking over `.axaml` editors (split/tab preview), theme switching, runnable-assembly selection, debug-previewer and multi-window preview are not implemented.
+- The split preview applies to every `*.axaml` file, including non-Avalonia XAML files in the same folder; those show an error explaining that no Avalonia `.csproj` owns the file. AvaloniaRider features such as theme switching, runnable-assembly selection, debug-previewer and interactive preview are not implemented.
 - After changing C# code, press **Restart** (or run **Avalonia: Restart Preview**) to rebuild. Pure XAML edits need no restart.
 - The first `dotnet build` runs synchronously inside one plugin call, bounded by the 60-second task limit. Very large first-time restores may time out — run `dotnet build` in a terminal once beforehand.
 

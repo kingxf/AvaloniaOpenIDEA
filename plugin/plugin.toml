@@ -4,7 +4,7 @@ version = "0.1.0"
 description = """
 Develop Avalonia applications inside OpenIDEA: create projects from the official Avalonia templates and preview any `.axaml` file live, side by side with your code.
 
-**Preview**: open the **Avalonia Preview** tool window and edit a `.axaml` file. Every change is sent to Avalonia's own designer previewer (`Avalonia.Designer.HostApp` from your project's NuGet packages), so the picture you see is rendered by the same engine and version your app uses. XAML errors are shown in the preview pane without leaving the editor.
+**Preview**: opening an `.axaml` file shows the **Avalonia Preview** beside the text editor automatically. Use the layout switch in the tab strip to choose Editor Only, Editor and Avalonia Preview, or Avalonia Preview Only. The **Avalonia Preview** tool window is also available from the right side bar. Every change is sent to Avalonia's own designer previewer (`Avalonia.Designer.HostApp` from your project's NuGet packages), so the picture you see is rendered by the same engine and version your app uses. XAML errors are shown in the preview pane without leaving the editor.
 
 **New project**: run **Avalonia: New Project…** inside an open folder to scaffold an Avalonia App, MVVM App or cross-platform solution with `dotnet new` and open it in a new window.
 
@@ -49,3 +49,16 @@ title = "Avalonia Preview"
 icon = "icons/avalonia.svg"
 location = "right"
 web = "web/index.html"
+
+[[contributes.customEditors]]
+id = "preview-editor"
+title = "Avalonia Preview"
+patterns = ["*.axaml"]
+priority = "default"
+layout = "split"
+web = "web/index.html"
+
+[[contributes.menus]]
+menu = "customEditor.toolbar"
+view = "preview-editor"
+command = "restart-preview"

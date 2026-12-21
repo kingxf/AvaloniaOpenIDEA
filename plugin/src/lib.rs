@@ -1,11 +1,12 @@
 //! Avalonia UI for OpenIDEA.
 //!
 //! Two things live here:
-//! * **Live preview** — a tool window web view polls this plugin; the plugin reads the
-//!   active `.axaml` document, starts a small .NET bridge (`AvaloniaPreviewBridge`) which
+//! * **Live preview** — two web views poll this plugin: the **Avalonia Preview** tool
+//!   window and the split custom editor opened for every `.axaml` file. The plugin reads
+//!   the active document, starts a small .NET bridge (`AvaloniaPreviewBridge`) which
 //!   speaks Avalonia's designer protocol to the `Avalonia.Designer.HostApp` that ships
 //!   inside the project's own Avalonia NuGet package, and forwards rendered PNG frames to
-//!   the web view.
+//!   whichever view asked for them.
 //! * **Project scaffolding** — a command that runs `dotnet new` with the official
 //!   Avalonia templates inside the open folder and opens the result in a new window.
 
@@ -18,7 +19,10 @@ use openidea_plugin::views::{Body, View, ViewEvent, Viewport, Views};
 use openidea_plugin::{Error, Invocation, LogLevel, NotificationLevel, PickItem, Plugin, Project, register_plugin};
 use serde_json::{Value, json};
 
+/// The right-side tool window.
 const VIEW: &str = "preview";
+/// The split custom editor opened for every `.axaml` file.
+const EDITOR_VIEW: &str = "preview-editor";
 
 /// The .NET bridge, compiled ahead of time and embedded into the Wasm component.
 /// On first use it is written to the plugin's private directory and run with `dotnet`.
@@ -47,15 +51,35 @@ struct Session {
     buf: String,
     /// Document version last sent to the previewer.
     version: Option<u64>,
-    /// Last frame sequence forwarded to the web view.
-    last_seq: u32,
+    /// Latest frame produced by the bridge: `(seq, data URI)`. Kept so a newly
+    /// mounted view (tool window or custom editor) can be sent the current
+    /// picture immediately with `hello`.
+    last_frame: Option<(u32, String)>,
+    /// Last frame sequence already delivered to each web view, so the same
+    /// frame is not posted twice to one view.
+    sent_seq: HashMap<String, u32>,
 }
 
-#[derive(Default)]
 struct Main {
     session: Option<Session>,
     session_counter: u32,
     builds: HashMap<String, BuildInfo>,
+    /// Which view the current invocation came from; replies go back to it.
+    active_view: String,
+    /// Views that have sent a message at least once (i.e. are mounted).
+    seen_views: Vec<String>,
+}
+
+impl Default for Main {
+    fn default() -> Self {
+        Self {
+            session: None,
+            session_counter: 0,
+            builds: HashMap::new(),
+            active_view: VIEW.to_string(),
+            seen_views: Vec::new(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -107,16 +131,19 @@ fn tail(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn post(payload: Value) {
-    let _ = host::post_view_message(VIEW, &payload.to_string());
+/// Post a message to one specific web view. The tool window and the custom
+/// editor are different views, and the frontend delivers by `pluginId/view`,
+/// so a reply sent to the wrong id never reaches the frame that asked.
+fn post(view: &str, payload: Value) {
+    let _ = host::post_view_message(view, &payload.to_string());
 }
 
-fn set_status(text: &str) {
-    post(json!({ "op": "status", "text": text }));
+fn set_status(view: &str, text: &str) {
+    post(view, json!({ "op": "status", "text": text }));
 }
 
-fn post_error(text: &str) {
-    post(json!({ "op": "error", "message": text }));
+fn post_error(view: &str, text: &str) {
+    post(view, json!({ "op": "error", "message": text }));
 }
 
 fn bridge_dir() -> Result<String, Error> {
@@ -223,7 +250,15 @@ impl Main {
         self.session = None;
     }
 
-    fn start_session(&mut self, ctx: &Invocation, xaml_path: &str, csproj: &str, version: u64, text: &str) -> Result<(), Error> {
+    fn start_session(
+        &mut self,
+        ctx: &Invocation,
+        xaml_path: &str,
+        csproj: &str,
+        version: u64,
+        text: &str,
+        view: &str,
+    ) -> Result<(), Error> {
         let project = ctx.project().ok_or_else(|| Error::Failed("Open a folder to preview Avalonia XAML.".into()))?;
         let info = match self.builds.get(csproj) {
             Some(info) => info.clone(),
@@ -264,36 +299,56 @@ impl Main {
             child,
             buf: String::new(),
             version: None,
-            last_seq: 0,
+            last_frame: None,
+            sent_seq: HashMap::new(),
         };
         send_update(&mut session, text, &rel)?;
         session.version = Some(version);
         self.session = Some(session);
-        set_status("Starting the Avalonia previewer…");
+        set_status(view, "Starting the Avalonia previewer…");
         Ok(())
+    }
+
+    /// Deliver the newest frame to the views that are actually mounted. Each
+    /// view keeps its own sequence, so opening the tool window beside a custom
+    /// editor (or vice versa) does not leave one of them on an old picture.
+    /// `force_view` is used on `hello`, when a page has just (re)loaded and may
+    /// have lost its frame even though the sequence was already recorded.
+    fn deliver_frames(&mut self, force_view: Option<&str>) {
+        let Some(session) = self.session.as_mut() else { return };
+        let Some((seq, data)) = session.last_frame.clone() else { return };
+        let views = self.seen_views.clone();
+        for view in views {
+            if Some(view.as_str()) != force_view && session.sent_seq.get(&view).copied() == Some(seq) {
+                continue;
+            }
+            post(&view, json!({ "op": "frame", "seq": seq, "data": data }));
+            session.sent_seq.insert(view, seq);
+        }
     }
 
     /// Reads pending bridge output, forwards frames/errors to the web view and sends
     /// changed XAML. Never blocks for long: the bridge prints a line per event.
     fn poll(&mut self, ctx: &Invocation) {
+        let view = self.active_view.clone();
         let Some(editor) = ctx.editor() else {
-            set_status("Open an .axaml file to start the preview.");
+            set_status(&view, "Open an .axaml file, then run Avalonia: Preview Current XAML.");
             return;
         };
         let path = editor.path();
         if !is_axaml(&path) {
-            set_status("The active file is not an .axaml file.");
+            set_status(&view, "The active file is not an .axaml file.");
             return;
         }
         let doc = match editor.document() {
             Ok(doc) => doc,
             Err(e) => {
-                set_status(&format!("Cannot read the active document: {e}"));
+                set_status(&view, &format!("Cannot read the active document: {e}"));
                 return;
             }
         };
         let Some(project) = ctx.project() else {
-            set_status("Open a folder to preview Avalonia XAML.");
+            set_status(&view, "Open a folder to preview Avalonia XAML.");
             return;
         };
 
@@ -311,13 +366,13 @@ impl Main {
             let csproj = match find_csproj(&project, &path) {
                 Ok(c) => c,
                 Err(e) => {
-                    post_error(&e.to_string());
+                    post_error(&view, &e.to_string());
                     return;
                 }
             };
-            if let Err(e) = self.start_session(ctx, &path, &csproj, doc.version, &doc.text) {
+            if let Err(e) = self.start_session(ctx, &path, &csproj, doc.version, &doc.text, &view) {
                 self.stop_session();
-                post_error(&e.to_string());
+                post_error(&view, &e.to_string());
                 return;
             }
         }
@@ -375,28 +430,25 @@ impl Main {
                 match ev.get("type").and_then(Value::as_str).unwrap_or("") {
                     "frame" => {
                         let seq = ev.get("seq").and_then(Value::as_u64).unwrap_or(0) as u32;
-                        if seq != session.last_seq {
-                            let frame_path = join(&session.session_dir, "frame.png");
-                            if let Ok(bytes) = host::fs::read_bytes(&frame_path) {
-                                let data = format!("data:image/png;base64,{}", STANDARD.encode(&bytes));
-                                post(json!({ "op": "frame", "seq": seq, "data": data }));
-                                session.last_seq = seq;
-                            }
+                        let frame_path = join(&session.session_dir, "frame.png");
+                        if let Ok(bytes) = host::fs::read_bytes(&frame_path) {
+                            let data = format!("data:image/png;base64,{}", STANDARD.encode(&bytes));
+                            session.last_frame = Some((seq, data));
                         }
                     }
                     "error" => {
                         let exception = ev.get("exception");
                         let line = exception.and_then(|e| e.get("line")).and_then(Value::as_u64);
                         let position = exception.and_then(|e| e.get("position")).and_then(Value::as_u64);
-                        post(json!({
+                        post(&view, json!({
                             "op": "error",
                             "message": ev.get("message").and_then(Value::as_str).unwrap_or("XAML error"),
                             "line": line,
                             "position": position,
                         }));
                     }
-                    "ok" => post(json!({ "op": "ok" })),
-                    "ready" => set_status("Previewer ready"),
+                    "ok" => post(&view, json!({ "op": "ok" })),
+                    "ready" => set_status(&view, "Previewer ready"),
                     "fatal" => {
                         let message = ev.get("message").and_then(Value::as_str).unwrap_or("Previewer failed to start").to_string();
                         died = Some(message);
@@ -417,20 +469,11 @@ impl Main {
             }
         }
 
+        self.deliver_frames(None);
+
         if let Some(message) = died {
             self.stop_session();
-            post_error(&message);
-        }
-    }
-
-    fn resend_frame(&self) {
-        let Some(session) = &self.session else { return };
-        if session.last_seq == 0 {
-            return;
-        }
-        if let Ok(bytes) = host::fs::read_bytes(&join(&session.session_dir, "frame.png")) {
-            let data = format!("data:image/png;base64,{}", STANDARD.encode(&bytes));
-            post(json!({ "op": "frame", "seq": session.last_seq, "data": data }));
+            post_error(&view, &message);
         }
     }
 
@@ -506,7 +549,7 @@ impl Main {
         host::notify(
             NotificationLevel::Info,
             "Avalonia project created",
-            &format!("{new_dir}\nOpen the new window, then run Avalonia: Preview Current XAML in any .axaml file."),
+            &format!("{new_dir}\nOpen the new window and edit any .axaml file: the Avalonia Preview opens beside it."),
         );
         let _ = host::open_project(&new_dir, true);
         Ok(None)
@@ -524,15 +567,23 @@ impl Plugin for Main {
                         return Ok(None);
                     }
                 }
+                self.active_view = VIEW.to_string();
                 host::reveal_view(VIEW)?;
-                post(json!({ "op": "wake" }));
+                post(VIEW, json!({ "op": "wake" }));
                 Ok(None)
             }
             "restart-preview" => {
                 self.stop_session();
                 self.builds.clear();
-                host::reveal_view(VIEW)?;
-                post(json!({ "op": "wake" }));
+                if self.active_view == EDITOR_VIEW {
+                    // Restart from the split editor's toolbar: wake that view,
+                    // don't steal focus by revealing the tool window.
+                    post(EDITOR_VIEW, json!({ "op": "wake" }));
+                } else {
+                    self.active_view = VIEW.to_string();
+                    host::reveal_view(VIEW)?;
+                    post(VIEW, json!({ "op": "wake" }));
+                }
                 Ok(None)
             }
             "new-project" => self.new_project(ctx),
@@ -543,16 +594,22 @@ impl Plugin for Main {
 
 impl Views for Main {
     fn render(&mut self, view: &str, _viewport: Option<Viewport>, _ctx: &Invocation) -> Result<View, Error> {
-        if view != VIEW {
+        if view != VIEW && view != EDITOR_VIEW {
             return Err(Error::NotFound(view.into()));
         }
-        // The tool window is a web view; this body is only a fallback.
+        // Both declarations are web views; this body is only a fallback.
         Ok(View::new(Body::Message("Avalonia Preview".into())))
     }
 
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
-        if view != VIEW {
+        if view != VIEW && view != EDITOR_VIEW {
             return Ok(());
+        }
+        // The frontend delivers replies by `pluginId/view`: remember which
+        // frame is talking so pongs, frames and errors go back to it.
+        self.active_view = view.to_string();
+        if !self.seen_views.iter().any(|v| v == view) {
+            self.seen_views.push(view.to_string());
         }
         let ViewEvent::Message(text) = event else {
             return Ok(());
@@ -562,19 +619,20 @@ impl Views for Main {
         };
         match message.get("op").and_then(Value::as_str).unwrap_or("") {
             "hello" => {
-                self.resend_frame();
+                // A page that just mounted may have lost its frame on a reload.
+                self.deliver_frames(Some(view));
                 self.poll(ctx);
-                post(json!({ "op": "pong" }));
+                post(view, json!({ "op": "pong" }));
             }
             "poll" => {
                 self.poll(ctx);
-                post(json!({ "op": "pong" }));
+                post(view, json!({ "op": "pong" }));
             }
             "restart" => {
                 self.stop_session();
                 self.builds.clear();
                 self.poll(ctx);
-                post(json!({ "op": "pong" }));
+                post(view, json!({ "op": "pong" }));
             }
             "open-file" => {
                 if let Some(session) = &self.session {

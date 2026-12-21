@@ -122,6 +122,14 @@ fn rel_in_project(project_dir: &str, path: &str) -> String {
     }
 }
 
+fn base_name(path: &str) -> &str {
+    path.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(path)
+}
+
+fn post_file(view: &str, path: &str) {
+    post(view, json!({ "op": "file", "name": base_name(path), "path": path }));
+}
+
 fn tail(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars {
@@ -309,6 +317,7 @@ impl Main {
         send_update(&mut session, text, &rel)?;
         session.version = Some(version);
         self.session = Some(session);
+        post_file(view, xaml_path);
         set_status(view, "Starting the Avalonia previewer…");
         Ok(())
     }
@@ -386,6 +395,7 @@ impl Main {
             if session.xaml_path != path {
                 session.xaml_path = path.clone();
                 session.version = None;
+                post_file(&view, &path);
             }
 
             // Drain what the bridge printed since the last poll.
@@ -623,7 +633,12 @@ impl Views for Main {
         };
         match message.get("op").and_then(Value::as_str).unwrap_or("") {
             "hello" => {
-                // A page that just mounted may have lost its frame on a reload.
+                // A page that just mounted may have lost its frame or file label.
+                if let Some(editor) = ctx.editor() {
+                    post_file(view, &editor.path());
+                } else if let Some(session) = &self.session {
+                    post_file(view, &session.xaml_path);
+                }
                 self.deliver_frames(Some(view));
                 self.poll(ctx);
                 post(view, json!({ "op": "pong" }));

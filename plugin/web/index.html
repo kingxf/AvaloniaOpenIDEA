@@ -40,6 +40,10 @@
   .status-dot.error { background: var(--danger); }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
   #status { flex: 1 1 auto; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #file {
+    flex: 0 1 auto; max-width: 42%; color: var(--fg); font-weight: 600;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
   button {
     font: inherit; color: var(--fg); background: transparent;
     border: 1px solid var(--border); border-radius: 4px;
@@ -94,6 +98,7 @@
   <div class="toolbar">
     <span id="dot" class="status-dot"></span>
     <span class="spinner" id="spinner"></span>
+    <span id="file" title=""></span>
     <span id="status">Starting…</span>
     <button id="zoom" title="Toggle between fit-to-width and actual pixels">100%</button>
     <button id="restart" class="primary" title="Rebuild the project and restart the previewer">Restart</button>
@@ -119,6 +124,7 @@
   var errorText = document.getElementById("error-text");
   var errorTitle = document.getElementById("error-title");
   var statusEl = document.getElementById("status");
+  var fileEl = document.getElementById("file");
   var dot = document.getElementById("dot");
   var spinner = document.getElementById("spinner");
   var zoomBtn = document.getElementById("zoom");
@@ -184,6 +190,10 @@
     var msg;
     try { msg = JSON.parse(text); } catch (e) { return; }
     switch (msg.op) {
+      case "file":
+        fileEl.textContent = msg.name || "";
+        fileEl.title = msg.path || "";
+        break;
       case "pong":
         pollInFlight = false;
         clearTimeout(pollFallback);

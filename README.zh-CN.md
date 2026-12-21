@@ -57,9 +57,11 @@
 
 - **默认左右分屏预览**：打开任意 `.axaml` 文件时，标签页自动分成两半——一边是文本编辑器，一边是实时预览。标签栏提供 **Editor Only** / **Editor and Avalonia Preview** / **Avalonia Preview Only** 三个切换按钮，中间分隔条可以拖动。未保存的 XAML 也会随输入刷新。
 - **Avalonia Preview 工具窗口**：同一个页面也挂在右侧工具栏的工具窗口里；**Avalonia: Preview Current XAML** 命令会打开它。
+- **当前文件标签**：预览工具栏会显示正在预览的 `.axaml` 文件名，鼠标悬停可看到完整路径。
 - **XAML 错误提示**：语法/类型错误直接显示在预览面板底部，保留上一帧画面并变暗；修正后自动恢复。
 - **Restart**：预览面板里的 **Restart** 按钮、文本编辑器上方工具栏的按钮，以及 **Avalonia: Restart Preview** 命令都会强制重新 `dotnet build` 并重启预览器（修改 C# 代码、资源或 NuGet 包后使用）。
 - **Avalonia: New Project…** 命令：在当前打开的文件夹里用官方 `dotnet new` 模板创建项目（`avalonia.mvvm` / `avalonia.app` / `avalonia.xplat`），并在新窗口打开。
+- **新建文件模板**：OpenIDEA 已在「添加 › 文件」中内置 Avalonia User Control / Templated Control / Window / Resource Dictionary / Styles / Converter 等模板，本插件不重复添加。
 - 界面跟随 IDE 的明暗主题（使用 `--openidea-*` CSS 变量）。
 
 ## 环境要求
@@ -109,7 +111,7 @@ openidea-plugin link
 - **提示 "No .csproj file contains …"**：请把包含 Avalonia `.csproj` 的文件夹作为项目根目录打开，而不是上层未索引到它的目录。
 - **提示 "does not look like an Avalonia project"**：请引用 `Avalonia` NuGet 包并还原项目；预览器路径来自该包的 MSBuild 属性。
 - **提示 `Error during IL verification: Stack underflow at 0000: newobj`**：该页面的 `x:Class` 类型没有无参构造函数（依赖注入创建的视图常见这种情况）。Avalonia 运行时 XAML 编译器需要无参构造函数。桥接程序会自动去掉 `x:Class` 和事件处理器属性后重试，页面仍能渲染，但回退模式下不会执行后台代码；也可以自行给视图加一个设计期无参构造函数。
-- **`.axaml` 里跳转到定义 / 补全不工作**：这不是本插件提供的功能。OpenIDEA 通过内置的 `axsg-lsp` 语言服务器提供 XAML 语言功能。请确认项目可信且已还原，然后重启 OpenIDEA；若日志中 `axsg-lsp` 一直未显示初始化完成，请查看语言服务器输出。
+- **`.axaml` 里跳转到定义 / 补全 / 控件提示不工作**：这些不是本插件提供的功能。OpenIDEA 的 `axaml` 语言定义依赖外部 `axsg-lsp` 语言服务器。请先执行一次 `dotnet tool install --global XamlToCSharpGenerator.LanguageServer.Tool --prerelease`，然后重启 OpenIDEA，并确认项目可信且已还原；`axsg-lsp` 必须能在 `PATH` 中找到。
 
 ### 新建项目
 

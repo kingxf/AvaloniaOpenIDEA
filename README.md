@@ -59,9 +59,11 @@ Design notes:
 
 - **Side-by-side preview by default** — opening any `.axaml` file splits the tab: the text editor on one side, the live Avalonia preview on the other. The tab strip has **Editor Only** / **Editor and Avalonia Preview** / **Avalonia Preview Only** buttons, and the divider can be dragged. Unsaved XAML is previewed as you type.
 - **Avalonia Preview tool window** — the same page is also available as a tool window on the right stripe, and the **Avalonia: Preview Current XAML** command reveals it.
+- **Current file label** — the preview toolbar shows the basename of the `.axaml` being previewed; hover it for the full path.
 - **XAML error reporting** — parse/type errors appear at the bottom of the preview pane; the last good frame stays visible (dimmed) and recovers automatically once fixed.
 - **Restart** — a **Restart** button in the preview pane and a toolbar button above the text editor (plus the **Avalonia: Restart Preview** command) force a fresh `dotnet build` and restart the previewer (use it after changing C# code, resources or NuGet packages).
 - **Avalonia: New Project…** — creates a project inside the currently open folder with the official `dotnet new` templates (`avalonia.mvvm`, `avalonia.app`, `avalonia.xplat`) and opens it in a new window.
+- **New-file templates** — OpenIDEA already ships Avalonia User Control / Templated Control / Window / Resource Dictionary / Styles / Converter entries under **Add › File**; this plugin does not duplicate them.
 - Follows the IDE light/dark theme via the `--openidea-*` CSS variables.
 
 ## Requirements
@@ -111,7 +113,7 @@ Open **Settings › Plugins**, find **Avalonia UI** under *Linked for developmen
 - **"No .csproj file contains …"**: open the folder that contains the Avalonia `.csproj` as the project root, not a parent solution folder that does not index it.
 - **"does not look like an Avalonia project"**: reference the `Avalonia` NuGet package and restore the project; the previewer path comes from an MSBuild property of that package.
 - **"Error during IL verification: Stack underflow at 0000: newobj"**: the `x:Class` type of that view has no parameterless constructor (typical for DI-created views). Avalonia's runtime XAML compiler needs one. The bridge automatically retries with a design-safe copy of the XAML (without `x:Class` and event-handler attributes), so the page still renders; code-behind handlers are not executed in that fallback. You can also add a design-time parameterless constructor to the view yourself.
-- **Go to definition / completion inside `.axaml` does not work**: that is not provided by this plugin. OpenIDEA supplies XAML language features through its bundled `axsg-lsp` language server. Check that the project is trusted and restored, then restart OpenIDEA and look at the language-server output if `axsg-lsp` never reports "initialized".
+- **Go to definition / completion / control hints inside `.axaml` do not work**: those are not provided by this plugin. OpenIDEA's `axaml` language definition uses the external `axsg-lsp` language server. Install it once with `dotnet tool install --global XamlToCSharpGenerator.LanguageServer.Tool --prerelease`, restart OpenIDEA, and make sure the project is trusted and restored. The tool must be on `PATH` as `axsg-lsp`.
 
 ### Create a project
 

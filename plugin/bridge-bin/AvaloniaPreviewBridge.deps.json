@@ -1,0 +1,42 @@
+{
+  "runtimeTarget": {
+    "name": ".NETCoreApp,Version=v8.0",
+    "signature": ""
+  },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v8.0": {
+      "AvaloniaPreviewBridge/1.0.0": {
+        "dependencies": {
+          "Avalonia.Remote.Protocol": "12.2.2"
+        },
+        "runtime": {
+          "AvaloniaPreviewBridge.dll": {}
+        }
+      },
+      "Avalonia.Remote.Protocol/12.2.2": {
+        "runtime": {
+          "lib/net8.0/Avalonia.Remote.Protocol.dll": {
+            "assemblyVersion": "12.2.2.0",
+            "fileVersion": "12.2.2.0",
+            "localPath": "Avalonia.Remote.Protocol.dll"
+          }
+        }
+      }
+    }
+  },
+  "libraries": {
+    "AvaloniaPreviewBridge/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    },
+    "Avalonia.Remote.Protocol/12.2.2": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-B9GkI3TUEINRPs+zUWSZP9Qw2U9GWRb4KYNgcvy/V5s4yuPUDRfWGFwc/eq72oYAAaWjOGO0LgXYZE7zoEyvgw==",
+      "path": "avalonia.remote.protocol/12.2.2",
+      "hashPath": "avalonia.remote.protocol.12.2.2.nupkg.sha512"
+    }
+  }
+}

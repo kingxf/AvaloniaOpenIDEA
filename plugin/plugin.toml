@@ -1,0 +1,51 @@
+id = "kingxf.avalonia"
+name = "Avalonia UI"
+version = "0.1.0"
+description = """
+Develop Avalonia applications inside OpenIDEA: create projects from the official Avalonia templates and preview any `.axaml` file live, side by side with your code.
+
+**Preview**: open the **Avalonia Preview** tool window and edit a `.axaml` file. Every change is sent to Avalonia's own designer previewer (`Avalonia.Designer.HostApp` from your project's NuGet packages), so the picture you see is rendered by the same engine and version your app uses. XAML errors are shown in the preview pane without leaving the editor.
+
+**New project**: run **Avalonia: New Project…** inside an open folder to scaffold an Avalonia App, MVVM App or cross-platform solution with `dotnet new` and open it in a new window.
+
+Requirements: the .NET SDK on `PATH` (the `dotnet` program), and an Avalonia project that restores from NuGet.
+"""
+authors = ["kingxf"]
+homepage = "https://github.com/kingxf/AvaloniaOpenIDEA"
+license = "MIT"
+categories = ["frameworks", "tools"]
+icon = "icons/avalonia.svg"
+engines.openidea = "^1.24"
+wasm = "dist/plugin.wasm"
+activation = ["on-command:*", "on-view:preview"]
+
+[capabilities]
+required = ["project.read", "editor.read", "process:dotnet"]
+
+[capabilities.reasons]
+"project.read" = "Finds the .csproj that owns the XAML file being previewed, and locates the open project for new-project scaffolding."
+"editor.read" = "Reads the active .axaml document, including unsaved edits, and sends its text to the previewer."
+"process:dotnet" = "Runs dotnet build, dotnet new and Avalonia's designer previewer so XAML can be compiled and rendered."
+
+[[contributes.commands]]
+id = "preview"
+title = "Avalonia: Preview Current XAML"
+category = "Avalonia"
+icon = "icons/avalonia.svg"
+
+[[contributes.commands]]
+id = "restart-preview"
+title = "Avalonia: Restart Preview"
+category = "Avalonia"
+
+[[contributes.commands]]
+id = "new-project"
+title = "Avalonia: New Project…"
+category = "Avalonia"
+
+[[contributes.views]]
+id = "preview"
+title = "Avalonia Preview"
+icon = "icons/avalonia.svg"
+location = "right"
+web = "web/index.html"

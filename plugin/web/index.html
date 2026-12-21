@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Avalonia Preview</title>
+<style>
+  :root {
+    --bg: var(--openidea-bg, #ffffff);
+    --bg-elevated: var(--openidea-bg-elevated, #f6f7f9);
+    --bg-hover: var(--openidea-bg-hover, #eef0f3);
+    --fg: var(--openidea-fg, #1f2328);
+    --fg-muted: var(--openidea-fg-muted, #6b7280);
+    --border: var(--openidea-border, #d8dce2);
+    --accent: var(--openidea-accent, #2563eb);
+    --danger: var(--openidea-danger, #dc2626);
+    --success: var(--openidea-success, #16a34a);
+    --warning: var(--openidea-warning, #d97706);
+    --font: var(--openidea-font-ui, -apple-system, "Segoe UI", system-ui, sans-serif);
+    --mono: var(--openidea-font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; flex-direction: column;
+    background: var(--bg); color: var(--fg);
+    font-family: var(--font); font-size: 12px;
+    overflow: hidden;
+  }
+  .toolbar {
+    display: flex; align-items: center; gap: 6px;
+    padding: 6px 8px; border-bottom: 1px solid var(--border);
+    background: var(--bg-elevated); flex: 0 0 auto; min-height: 34px;
+  }
+  .status-dot {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--fg-muted); flex: 0 0 auto;
+  }
+  .status-dot.ok { background: var(--success); }
+  .status-dot.busy { background: var(--warning); animation: pulse 1.1s ease-in-out infinite; }
+  .status-dot.error { background: var(--danger); }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+  #status { flex: 1 1 auto; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  button {
+    font: inherit; color: var(--fg); background: transparent;
+    border: 1px solid var(--border); border-radius: 4px;
+    padding: 3px 8px; cursor: pointer; line-height: 16px;
+  }
+  button:hover { background: var(--bg-hover); }
+  button:active { transform: translateY(1px); }
+  button.primary { border-color: var(--accent); color: var(--accent); }
+  .stage {
+    position: relative; flex: 1 1 auto; min-height: 0;
+    display: flex; align-items: flex-start; justify-content: center;
+    overflow: auto; padding: 12px;
+    background:
+      linear-gradient(45deg, rgba(127,127,127,.07) 25%, transparent 25%, transparent 75%, rgba(127,127,127,.07) 75%) 0 0 / 16px 16px,
+      linear-gradient(45deg, rgba(127,127,127,.07) 25%, transparent 25%, transparent 75%, rgba(127,127,127,.07) 75%) 8px 8px / 16px 16px;
+  }
+  #frame {
+    display: none; max-width: 100%; height: auto;
+    background: #fff; border: 1px solid var(--border);
+    box-shadow: 0 2px 10px rgba(0,0,0,.12); border-radius: 2px;
+  }
+  #frame.actual { max-width: none; }
+  #frame.dim { opacity: .45; }
+  .empty {
+    margin: auto; text-align: center; color: var(--fg-muted);
+    max-width: 300px; line-height: 1.6; padding: 16px;
+  }
+  .empty strong { display: block; color: var(--fg); font-size: 13px; margin-bottom: 6px; }
+  .empty code { font-family: var(--mono); background: var(--bg-elevated); padding: 1px 4px; border-radius: 3px; }
+  #error {
+    display: none; position: absolute; left: 10px; right: 10px; bottom: 10px;
+    max-height: 55%; overflow: auto;
+    background: color-mix(in srgb, var(--danger) 10%, var(--bg));
+    border: 1px solid var(--danger); border-radius: 6px;
+    padding: 8px 10px; box-shadow: 0 4px 16px rgba(0,0,0,.15);
+  }
+  #error .title { color: var(--danger); font-weight: 600; margin-bottom: 4px; }
+  #error pre {
+    margin: 0; white-space: pre-wrap; word-break: break-word;
+    font-family: var(--mono); font-size: 11px; line-height: 1.45; color: var(--fg);
+  }
+  .spinner {
+    display: none; width: 14px; height: 14px; flex: 0 0 auto;
+    border: 2px solid var(--border); border-top-color: var(--accent);
+    border-radius: 50%; animation: spin .8s linear infinite;
+  }
+  .spinner.on { display: inline-block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+  <div class="toolbar">
+    <span id="dot" class="status-dot"></span>
+    <span class="spinner" id="spinner"></span>
+    <span id="status">Starting…</span>
+    <button id="zoom" title="Toggle between fit-to-width and actual pixels">100%</button>
+    <button id="restart" class="primary" title="Rebuild the project and restart the previewer">Restart</button>
+  </div>
+  <div class="stage" id="stage">
+    <img id="frame" alt="Avalonia preview" />
+    <div class="empty" id="empty">
+      <strong>No preview yet</strong>
+      Open an <code>.axaml</code> file in the editor. The preview updates as you type.
+    </div>
+    <div id="error">
+      <div class="title" id="error-title">XAML error</div>
+      <pre id="error-text"></pre>
+    </div>
+  </div>
+
+<script>
+(function () {
+  var api = window.openidea;
+  var frame = document.getElementById("frame");
+  var empty = document.getElementById("empty");
+  var errorBox = document.getElementById("error");
+  var errorText = document.getElementById("error-text");
+  var errorTitle = document.getElementById("error-title");
+  var statusEl = document.getElementById("status");
+  var dot = document.getElementById("dot");
+  var spinner = document.getElementById("spinner");
+  var zoomBtn = document.getElementById("zoom");
+  var actualSize = false;
+  var pollTimer = null;
+  var pollInFlight = false;
+  var pollFallback = null;
+  var lastFrame = null;
+  var hasFrame = false;
+
+  function send(obj) {
+    try { api.postMessage(JSON.stringify(obj)); } catch (e) { /* view is going away */ }
+  }
+
+  function setStatus(text, kind) {
+    statusEl.textContent = text;
+    statusEl.title = text;
+    dot.className = "status-dot" + (kind ? " " + kind : "");
+    spinner.className = "spinner" + (kind === "busy" ? " on" : "");
+  }
+
+  function schedulePoll(delay) {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, delay);
+  }
+
+  function poll() {
+    if (pollInFlight) return;
+    pollInFlight = true;
+    send({ op: "poll" });
+    clearTimeout(pollFallback);
+    pollFallback = setTimeout(function () {
+      // The plugin did not answer in time (busy building, or view just moved).
+      pollInFlight = false;
+      schedulePoll(50);
+    }, 1500);
+  }
+
+  function showFrame(data) {
+    lastFrame = data;
+    hasFrame = true;
+    frame.src = data;
+    frame.style.display = "block";
+    empty.style.display = "none";
+  }
+
+  function hideError() {
+    errorBox.style.display = "none";
+  }
+
+  function showError(message, line, position) {
+    var where = "";
+    if (line !== null && line !== undefined) {
+      where = " (line " + line + (position !== null && position !== undefined ? ", position " + position : "") + ")";
+    }
+    errorTitle.textContent = "XAML error" + where;
+    errorText.textContent = message || "Unknown error";
+    errorBox.style.display = "block";
+    frame.classList.add("dim");
+  }
+
+  api.onMessage(function (text) {
+    var msg;
+    try { msg = JSON.parse(text); } catch (e) { return; }
+    switch (msg.op) {
+      case "pong":
+        pollInFlight = false;
+        clearTimeout(pollFallback);
+        schedulePoll(220);
+        break;
+      case "frame":
+        showFrame(msg.data);
+        hideError();
+        frame.classList.remove("dim");
+        setStatus("Live · " + (msg.width || "?") + "×" + (msg.height || "?"), "ok");
+        break;
+      case "ok":
+        hideError();
+        frame.classList.remove("dim");
+        setStatus("Rendered", "ok");
+        break;
+      case "status":
+        setStatus(msg.text, /start|build|restart|install/i.test(msg.text) ? "busy" : "");
+        break;
+      case "error":
+        showError(msg.message, msg.line, msg.position);
+        setStatus("Error — fix the XAML and keep typing", "error");
+        break;
+      case "wake":
+        pollInFlight = false;
+        clearTimeout(pollFallback);
+        schedulePoll(0);
+        break;
+    }
+  });
+
+  zoomBtn.addEventListener("click", function () {
+    actualSize = !actualSize;
+    frame.classList.toggle("actual", actualSize);
+    zoomBtn.textContent = actualSize ? "Fit" : "100%";
+  });
+
+  document.getElementById("restart").addEventListener("click", function () {
+    hideError();
+    setStatus("Restarting previewer…", "busy");
+    send({ op: "restart" });
+    pollInFlight = false;
+    schedulePoll(400);
+  });
+
+  frame.addEventListener("load", function () {
+    if (!hasFrame && lastFrame) showFrame(lastFrame);
+  });
+
+  // Initial handshake: the plugin replies with the latest frame, if any.
+  send({ op: "hello" });
+  schedulePoll(300);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+# Rust build output
+plugin/target/
+sdk/openidea-plugin/target/
+**/*.rs.bk
+
+# .NET build output
+bridge/bin/
+bridge/obj/
+bridge/out/
+
+# Locally built plugin packages and release artifacts
+/dist/
+*.oiplugin
+*.key
+
+# Logs and temporary files
+*.log
+.DS_Store
+Thumbs.db

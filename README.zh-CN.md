@@ -108,6 +108,7 @@ openidea-plugin link
 - **完全没有预览 / 提示 "plugin is waiting for your permission"**：链接或安装插件后，打开 **Settings › Plugins › Avalonia UI › Review Permissions…** 点 **Allow**，然后重新加载窗口。能力未授权前插件代码（包括预览）不会运行。
 - **提示 "No .csproj file contains …"**：请把包含 Avalonia `.csproj` 的文件夹作为项目根目录打开，而不是上层未索引到它的目录。
 - **提示 "does not look like an Avalonia project"**：请引用 `Avalonia` NuGet 包并还原项目；预览器路径来自该包的 MSBuild 属性。
+- **提示 `Error during IL verification: Stack underflow at 0000: newobj`**：该页面的 `x:Class` 类型没有无参构造函数（依赖注入创建的视图常见这种情况）。Avalonia 运行时 XAML 编译器需要无参构造函数。桥接程序会自动去掉 `x:Class` 和事件处理器属性后重试，页面仍能渲染，但回退模式下不会执行后台代码；也可以自行给视图加一个设计期无参构造函数。
 - **`.axaml` 里跳转到定义 / 补全不工作**：这不是本插件提供的功能。OpenIDEA 通过内置的 `axsg-lsp` 语言服务器提供 XAML 语言功能。请确认项目可信且已还原，然后重启 OpenIDEA；若日志中 `axsg-lsp` 一直未显示初始化完成，请查看语言服务器输出。
 
 ### 新建项目
@@ -187,6 +188,7 @@ AvaloniaOpenIDEA/
 - **仅在 Windows + Avalonia 12.2.2 上实测。** 桥接程序引用 `Avalonia.Remote.Protocol 12.2.2`；Avalonia 11.x 协议大体相同但未验证，如果旧版本握手失败，把 `bridge/AvaloniaPreviewBridge.csproj` 里的 `Avalonia.Remote.Protocol` 版本改成与项目一致后重新发布桥接程序即可。
 - 预览视口由 HostApp 按 XAML 的 `d:DesignWidth` / `d:DesignHeight` 或默认 800×450 决定，不支持拖动改尺寸，只有 Fit / 100% 缩放切换。
 - 只有静态画面，不支持在预览里点击、输入交互。
+- 使用设计期回退（视图只有带依赖注入参数的构造函数）时，不会执行后台代码的构造函数和事件处理器；绑定仍然有效，但事件不会在预览里触发。
 - 分屏预览会匹配所有 `*.axaml` 文件，包括同一目录下的非 Avalonia XAML 文件；这类文件会显示「找不到所属 Avalonia `.csproj`」的错误。AvaloniaRider 的主题切换、可运行程序集选择、Debug 预览器、可交互预览等功能尚未实现。
 - 修改 C# 代码后需点 **Restart**（或运行 **Avalonia: Restart Preview**）重新构建；纯 XAML 修改无需重启。
 - 首次预览时的 `dotnet build` 在一次插件调用里同步执行，受 60 秒任务时限约束；特别大的项目首次还原可能超时，先在终端里 `dotnet build` 一次即可。

@@ -110,6 +110,7 @@ Open **Settings › Plugins**, find **Avalonia UI** under *Linked for developmen
 - **No preview at all / "plugin is waiting for your permission"**: after linking or installing, open **Settings › Plugins › Avalonia UI › Review Permissions…** and click **Allow**, then reload the window. Until the capabilities are granted, plugin code (including the preview) does not run.
 - **"No .csproj file contains …"**: open the folder that contains the Avalonia `.csproj` as the project root, not a parent solution folder that does not index it.
 - **"does not look like an Avalonia project"**: reference the `Avalonia` NuGet package and restore the project; the previewer path comes from an MSBuild property of that package.
+- **"Error during IL verification: Stack underflow at 0000: newobj"**: the `x:Class` type of that view has no parameterless constructor (typical for DI-created views). Avalonia's runtime XAML compiler needs one. The bridge automatically retries with a design-safe copy of the XAML (without `x:Class` and event-handler attributes), so the page still renders; code-behind handlers are not executed in that fallback. You can also add a design-time parameterless constructor to the view yourself.
 - **Go to definition / completion inside `.axaml` does not work**: that is not provided by this plugin. OpenIDEA supplies XAML language features through its bundled `axsg-lsp` language server. Check that the project is trusted and restored, then restart OpenIDEA and look at the language-server output if `axsg-lsp` never reports "initialized".
 
 ### Create a project
@@ -189,6 +190,7 @@ AvaloniaOpenIDEA/
 - **Tested with Avalonia 12.2.2 on Windows only.** The bridge references `Avalonia.Remote.Protocol 12.2.2`. Avalonia 11.x uses a very similar protocol but has not been verified; if the handshake fails on an older version, change the `Avalonia.Remote.Protocol` version in `bridge/AvaloniaPreviewBridge.csproj` to match the project and rebuild the bridge.
 - The preview viewport is chosen by HostApp from the XAML (`d:DesignWidth` / `d:DesignHeight`, default 800×450). Dragging to resize is not supported; only Fit / 100% zoom.
 - Static frames only: clicking and typing inside the preview are not supported.
+- When the design-safe fallback is used (views with DI constructors), code-behind constructors and event handlers are not executed; bindings still work, but events do not fire in the preview.
 - The split preview applies to every `*.axaml` file, including non-Avalonia XAML files in the same folder; those show an error explaining that no Avalonia `.csproj` owns the file. AvaloniaRider features such as theme switching, runnable-assembly selection, debug-previewer and interactive preview are not implemented.
 - After changing C# code, press **Restart** (or run **Avalonia: Restart Preview**) to rebuild. Pure XAML edits need no restart.
 - The first `dotnet build` runs synchronously inside one plugin call, bounded by the 60-second task limit. Very large first-time restores may time out — run `dotnet build` in a terminal once beforehand.

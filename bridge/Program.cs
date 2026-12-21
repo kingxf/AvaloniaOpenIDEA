@@ -15,6 +15,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Avalonia.Remote.Protocol;
 using Avalonia.Remote.Protocol.Designer;
 using Avalonia.Remote.Protocol.Viewport;
@@ -39,6 +40,54 @@ internal static class Program
     private static readonly StringBuilder HostLog = new();
     private static string _relXamlPath = "";
     private static string _xamlPath = "";
+    private static string _originalXaml = "";
+    private static bool _designSafe;
+    private static int _suppressedUnderflows;
+
+    // Avalonia's runtime XAML compiler instantiates the x:Class type through its
+    // parameterless constructor. Views that use DI constructors make XamlX emit
+    // `newobj` without arguments, which surfaces as:
+    //   "Error during IL verification: Stack underflow at 0000: newobj".
+    // A design preview does not need the code-behind type, so on that specific
+    // failure we retry with a copy that omits x:Class and event handlers.
+    private static readonly Regex XClassAttribute = new(
+        @"\s+x:Class\s*=\s*(?:""[^""]*""|'[^']*')",
+        RegexOptions.Compiled);
+
+    private static readonly Regex EventHandlerAttribute = new(
+        @"\s+(?:Loaded|Unloaded|Initialized|AttachedToVisualTree|DetachedFromVisualTree|" +
+        @"Click|DoubleClick|Tapped|DoubleTapped|RightTapped|Holding|" +
+        @"PointerPressed|PointerReleased|PointerMoved|PointerEntered|PointerExited|" +
+        @"PointerWheelChanged|PointerCaptureLost|KeyDown|KeyUp|TextInput|" +
+        @"GotFocus|LostFocus|SelectionChanged|TextChanged|ValueChanged|" +
+        @"Checked|Unchecked|IsCheckedChanged|Closing|Closed|Opened|" +
+        @"Activated|Deactivated|Resized|WindowStateChanged|PropertyChanged|" +
+        @"DataContextChanged|SizeChanged|LayoutUpdated|ScrollChanged|" +
+        @"Drop|DragEnter|DragLeave|DragOver|DragDrop|" +
+        @"GotMouseCapture|LostMouseCapture|MouseEnter|MouseLeave|MouseMove|MouseDown|MouseUp)" +
+        @"\s*=\s*(?:""[^""]*""|'[^']*')",
+        RegexOptions.Compiled);
+
+    /// <summary>
+    /// Returns a XAML document that can be rendered without the code-behind type.
+    /// The editor sometimes includes a UTF-8 BOM in the document text; XamlX's
+    /// XML parser rejects a leading U+FEFF in a .NET string.
+    /// </summary>
+    private static string ToDesignSafeXaml(string xaml)
+    {
+        var classes = XClassAttribute.Matches(xaml).Count;
+        var events = EventHandlerAttribute.Matches(xaml).Count;
+        var result = XClassAttribute.Replace(xaml.TrimStart('\uFEFF'), "");
+        result = EventHandlerAttribute.Replace(result, "");
+        Log($"design-safe preview: removed x:Class ({classes}) and event handler ({events}) attributes");
+        return result;
+    }
+
+    private static bool IsConstructorUnderflow(string? error) =>
+        error is not null &&
+        error.Contains("IL verification", StringComparison.OrdinalIgnoreCase) &&
+        error.Contains("newobj", StringComparison.OrdinalIgnoreCase) &&
+        error.Contains("Stack underflow", StringComparison.OrdinalIgnoreCase);
 
     private static void Emit(object payload)
     {
@@ -54,6 +103,12 @@ internal static class Program
 
     private static int Main(string[] args)
     {
+        // The plugin talks to us with UTF-8 JSON lines on stdin/stdout. On Windows
+        // Console.In otherwise uses the OEM code page, which turns a UTF-8 BOM
+        // into "ï»¿" and corrupts non-ASCII XAML text.
+        Console.InputEncoding = new UTF8Encoding(false);
+        Console.OutputEncoding = new UTF8Encoding(false);
+
         string? hostApp = null;
         var width = 900.0;
         var height = 640.0;
@@ -86,7 +141,8 @@ internal static class Program
             _relXamlPath = Path.GetRelativePath(_projectDir, _xamlPath).Replace('\\', '/');
             if (_xamlProjectPath.Length == 0)
                 _xamlProjectPath = "/" + _relXamlPath;
-            _currentXaml = File.ReadAllText(_xamlPath);
+            _originalXaml = File.ReadAllText(_xamlPath).TrimStart('\uFEFF');
+            _currentXaml = _originalXaml;
             _appPath = Path.GetFullPath(_appPath);
             hostApp = Path.GetFullPath(hostApp);
 
@@ -109,7 +165,10 @@ internal static class Program
                         case "update":
                             if (doc.RootElement.TryGetProperty("xaml", out var xamlEl) && xamlEl.GetString() is { } xaml)
                             {
-                                _currentXaml = xaml;
+                                _originalXaml = xaml.TrimStart('\uFEFF');
+                                _currentXaml = _originalXaml;
+                                _designSafe = false;
+                                _suppressedUnderflows = 0;
                                 if (doc.RootElement.TryGetProperty("xamlRel", out var relEl) && relEl.GetString() is { Length: > 0 } rel)
                                 {
                                     _xamlProjectPath = rel.StartsWith('/') ? rel : "/" + rel;
@@ -238,6 +297,21 @@ internal static class Program
             case UpdateXamlResultMessage result:
                 if (!string.IsNullOrEmpty(result.Error))
                 {
+                    if (!_designSafe && IsConstructorUnderflow(result.Error))
+                    {
+                        _designSafe = true;
+                        // HostApp can report the same failed update twice; ignore the
+                        // first stale error that arrives after the retry is sent.
+                        _suppressedUnderflows = 1;
+                        _currentXaml = ToDesignSafeXaml(_originalXaml);
+                        SendUpdate();
+                        break;
+                    }
+                    if (_designSafe && _suppressedUnderflows > 0 && IsConstructorUnderflow(result.Error))
+                    {
+                        _suppressedUnderflows--;
+                        break;
+                    }
                     Emit(new
                     {
                         type = "error",

@@ -2,9 +2,11 @@ id = "kingxf.avalonia"
 name = "Avalonia UI"
 version = "0.1.0"
 description = """
-Develop Avalonia applications inside OpenIDEA: create projects from the official Avalonia templates, add Avalonia files from the New menu, and preview any `.axaml` file live, side by side with your code.
+Develop Avalonia applications inside OpenIDEA: create projects from the official Avalonia templates, add Avalonia files from the New menu, preview any `.axaml` file live beside your code, and get lightweight CommunityToolkit.MVVM completion and validation while you type.
 
 **Preview**: opening an `.axaml` file shows the **Avalonia Preview** beside the text editor automatically. Use the layout switch in the tab strip to choose Editor Only, Editor and Avalonia Preview, or Avalonia Preview Only. The **Avalonia Preview** tool window is also available from the right side bar. Every change is sent to Avalonia's own designer previewer (`Avalonia.Designer.HostApp` from your project's NuGet packages), so the picture you see is rendered by the same engine and version your app uses. XAML errors are shown in the preview pane without leaving the editor.
+
+**MVVM assistance**: C# and `.axaml` editors get fast, text-based completion for CommunityToolkit.MVVM patterns: `[ObservableProperty]`, `[RelayCommand]`, generated property/command names, partial hooks such as `OnNameChanged`, and command extension methods. Common mistakes such as a missing `using`, a non-partial view model, or binding to `Save` instead of `SaveCommand` are reported inline. Full Control/property navigation is still provided by the external `axsg-lsp` language server.
 
 **New project**: run **Avalonia: New Project…** inside an open folder to scaffold an Avalonia App, MVVM App or cross-platform solution with `dotnet new` and open it in a new window.
 
@@ -17,13 +19,19 @@ categories = ["frameworks", "tools"]
 icon = "icons/avalonia.svg"
 engines.openidea = "^1.24"
 wasm = "dist/plugin.wasm"
-activation = ["on-command:*", "on-view:preview"]
+activation = [
+    "on-command:*",
+    "on-view:preview",
+    "on-view:preview-editor",
+    "on-language:axaml",
+    "on-language:csharp",
+]
 
 [capabilities]
 required = ["project.read", "editor.read", "process:dotnet"]
 
 [capabilities.reasons]
-"project.read" = "Finds the .csproj that owns the XAML file being previewed, and locates the open project for new-project scaffolding."
+"project.read" = "Finds the .csproj that owns the XAML file being previewed, locates the open project for scaffolding, and reads ViewModel C# files for MVVM completion and validation."
 "editor.read" = "Reads the active .axaml document, including unsaved edits, and sends its text to the previewer."
 "process:dotnet" = "Runs dotnet build, dotnet new and Avalonia's designer previewer so XAML can be compiled and rendered."
 
@@ -57,6 +65,11 @@ patterns = ["*.axaml"]
 priority = "default"
 layout = "split"
 web = "web/index.html"
+
+# Fast, text-based CommunityToolkit.MVVM completion and inline validation.
+[[contributes.providers]]
+kinds = ["completion", "diagnostics"]
+languages = ["axaml", "csharp"]
 
 [[contributes.menus]]
 menu = "customEditor.toolbar"

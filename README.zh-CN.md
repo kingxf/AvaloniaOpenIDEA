@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-一个 [OpenIDEA](https://openidea.sh) 的 [Avalonia](https://avaloniaui.net) 开发插件：用官方模板新建 Avalonia 项目，并在编辑 `.axaml` 页面时**实时预览**——相当于 Rider 里 AvaloniaRider 预览器的 OpenIDEA 版本。
+一个 [OpenIDEA](https://openidea.sh) 的 [Avalonia](https://avaloniaui.net) 开发插件：用官方模板新建 Avalonia 项目，在编辑 `.axaml` 页面时**实时预览**，并提供轻量的 **CommunityToolkit.MVVM** 补全与行内校验——相当于 Rider 里 AvaloniaRider 预览器的 OpenIDEA 版本。
 
 - 插件 ID：`kingxf.avalonia`
 - 适用版本：OpenIDEA `0.1.62`（插件 API 1.25；清单要求 `^1.24`）
@@ -62,6 +62,7 @@
 - **Restart**：预览面板里的 **Restart** 按钮、文本编辑器上方工具栏的按钮，以及 **Avalonia: Restart Preview** 命令都会强制重新 `dotnet build` 并重启预览器（修改 C# 代码、资源或 NuGet 包后使用）。
 - **Avalonia: New Project…** 命令：在当前打开的文件夹里用官方 `dotnet new` 模板创建项目（`avalonia.mvvm` / `avalonia.app` / `avalonia.xplat`），并在新窗口打开。
 - **新建文件模板**：插件向「添加 › 文件」贡献 7 个 Avalonia 模板（User Control、Templated Control、Window、Resource Dictionary、Styles、Converter、Multi Converter）。`.axaml` 视图模板会询问写入 `x:Class` 的命名空间；C# 转换器模板会根据最近的 `.csproj` 自动推断命名空间。
+- **CommunityToolkit.MVVM 辅助**：在 C# 和 `.axaml` 中输入 `[` 可补全 `[ObservableProperty]`、`[RelayCommand]` 和依赖属性；在 `nameof(...)` 或实现部分方法时，会提示生成的属性/命令名（`Name`、`SaveCommand`、`SaveCancelCommand`）、`OnNameChanged` 钩子，以及 `NotifyCanExecuteChanged()`、`Cancel()`、`ExecuteAsync()` 等扩展方法。行内诊断会提示缺少 `using`、ViewModel 不是 `partial`、字段名不规范、`CanExecute`/`NotifyCanExecuteChangedFor` 目标不存在，以及 `Command="{Binding Save}"` 应改为 `SaveCommand` 等绑定问题。
 - 界面跟随 IDE 的明暗主题（使用 `--openidea-*` CSS 变量）。
 
 ## 环境要求
@@ -90,8 +91,8 @@ openidea-plugin link
 
 | 权限 | 风险 | 用途 |
 | - | - | - |
-| `project.read` | 低 | 找到 `.axaml` 所属的 `.csproj`、项目根目录，以及新建项目时定位工作目录 |
-| `editor.read` | 低 | 读取当前 `.axaml` 文档（含未保存内容）发给预览器 |
+| `project.read` | 低 | 找到 `.axaml` 所属的 `.csproj`、项目根目录、新建项目时定位工作目录，并读取 ViewModel 文件用于 MVVM 补全与校验 |
+| `editor.read` | 低 | 读取当前 `.axaml`/C# 文档（含未保存内容），用于预览和编辑器辅助 |
 | `process:dotnet` | 高 | 运行 `dotnet build`、`dotnet new` 和 Avalonia 设计器预览器 |
 
 `process:dotnet` 会被解析为 `PATH` 上 `dotnet` 的绝对路径并按内容哈希固定；如果可执行文件发生变化，OpenIDEA 会重新请求授权。
@@ -104,6 +105,25 @@ openidea-plugin link
 2. 打开任意 `.axaml` 文件——预览会自动出现在代码旁边。
 3. 首次打开会执行 `dotnet build`（几秒到几十秒），随后启动预览器并显示画面；之后编辑 XAML 会自动刷新。
 4. 用标签栏的布局按钮可以隐藏编辑器或预览，也可以拖动分隔条。如果想用独立面板，从查找操作（`Ctrl+Shift+A` / `⌘⇧A`）运行 **Avalonia: Preview Current XAML**，或点击右侧工具栏的 **Avalonia Preview** 图标。
+
+### 获取 MVVM 补全与行内检查
+
+打开使用 `CommunityToolkit.Mvvm` 的 ViewModel：
+
+```csharp
+public partial class MainViewModel : ObservableObject
+{
+    [ObservableProperty]
+    private string? name;
+
+    [RelayCommand]
+    private async Task SaveAsync() { }
+}
+```
+
+输入 `[` 会出现 Toolkit 特性及常用变体；在 `nameof(...)` 中或实现钩子方法时，会提示 `Name`、`OnNameChanged`、`SaveCommand` 以及本文件声明的 `CanExecute` 成员。在 `.axaml` 的 `Command="{Binding …}"` 中，会提示项目里 ViewModel 生成的命令；如果只写了 `Save`，会给出建议改为 `SaveCommand` 的警告。
+
+该补全采用轻量文本扫描并做缓存，以满足 OpenIDEA 编辑器提供器的响应时间要求；它不会替代 C# 的 Roslyn 语言服务，也不会替代 `axsg-lsp`。
 
 ### 常见问题
 
@@ -171,7 +191,7 @@ AvaloniaOpenIDEA/
 ├─ plugin/                     # OpenIDEA 插件（Rust → wasm32-wasip2）
 │  ├─ plugin.toml              # 清单：ID、权限、命令、工具窗口、自定义编辑器
 │  ├─ Cargo.toml / Cargo.lock
-│  ├─ src/lib.rs               # 插件逻辑（预览会话、轮询、项目脚手架）
+│  ├─ src/lib.rs               # 插件逻辑（预览会话、轮询、项目脚手架、MVVM 提供器）
 │  ├─ web/index.html           # 预览面板页面（单文件，无外部依赖）
 │  ├─ icons/avalonia.svg
 │  ├─ bridge-bin/              # 编译好的 .NET 桥接程序（会被打进 wasm）
@@ -193,6 +213,7 @@ AvaloniaOpenIDEA/
 - 使用设计期回退（视图只有带依赖注入参数的构造函数）时，不会执行后台代码的构造函数和事件处理器；绑定仍然有效，但事件不会在预览里触发。
 - 分屏预览会匹配所有 `*.axaml` 文件，包括同一目录下的非 Avalonia XAML 文件；这类文件会显示「找不到所属 Avalonia `.csproj`」的错误。AvaloniaRider 的主题切换、可运行程序集选择、Debug 预览器、可交互预览等功能尚未实现。
 - 修改 C# 代码后需点 **Restart**（或运行 **Avalonia: Restart Preview**）重新构建；纯 XAML 修改无需重启。
+- MVVM 补全与校验是快速文本扫描，不是完整语义分析。它理解当前文档以及常见 ViewModel 文件里的 `[ObservableProperty]` / `[RelayCommand]` 惯例，但无法解析其他 `partial` 文件里任意生成的成员或复杂表达式；最终结果仍以 Roslyn 和 `axsg-lsp` 为准。
 - 首次预览时的 `dotnet build` 在一次插件调用里同步执行，受 60 秒任务时限约束；特别大的项目首次还原可能超时，先在终端里 `dotnet build` 一次即可。
 
 ## 许可与致谢

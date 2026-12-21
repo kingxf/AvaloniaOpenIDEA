@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-An [OpenIDEA](https://openidea.sh) plugin for [Avalonia](https://avaloniaui.net) development: scaffold Avalonia projects from the official templates and **preview `.axaml` pages live** while you edit — the OpenIDEA counterpart of Rider's AvaloniaRider previewer.
+An [OpenIDEA](https://openidea.sh) plugin for [Avalonia](https://avaloniaui.net) development: scaffold Avalonia projects from the official templates, **preview `.axaml` pages live** while you edit, and get lightweight **CommunityToolkit.MVVM** completion and inline validation — the OpenIDEA counterpart of Rider's AvaloniaRider previewer.
 
 - Plugin id: `kingxf.avalonia`
 - Target: OpenIDEA `0.1.62` (plugin API 1.25; manifest requires `^1.24`)
@@ -64,6 +64,7 @@ Design notes:
 - **Restart** — a **Restart** button in the preview pane and a toolbar button above the text editor (plus the **Avalonia: Restart Preview** command) force a fresh `dotnet build` and restart the previewer (use it after changing C# code, resources or NuGet packages).
 - **Avalonia: New Project…** — creates a project inside the currently open folder with the official `dotnet new` templates (`avalonia.mvvm`, `avalonia.app`, `avalonia.xplat`) and opens it in a new window.
 - **New-file templates** — seven Avalonia entries (User Control, Templated Control, Window, Resource Dictionary, Styles, Converter, Multi Converter) are contributed to **Add › File**. The `.axaml` view templates ask for the namespace to write into `x:Class`; C# converter templates infer the namespace from the nearest `.csproj`.
+- **CommunityToolkit.MVVM assistance** — in C# and `.axaml`, completion offers `[ObservableProperty]`, `[RelayCommand]`, dependency attributes, generated property/command names (`Name`, `SaveCommand`, `SaveCancelCommand`), generated partial hooks (`OnNameChanged`), and command extension methods (`NotifyCanExecuteChanged()`, `Cancel()`, `ExecuteAsync()`). Inline diagnostics flag a missing `using`, a non-partial view model, unusual field names, unresolved `CanExecute`/`NotifyCanExecuteChangedFor` targets, and command bindings such as `Command="{Binding Save}"` instead of `SaveCommand`.
 - Follows the IDE light/dark theme via the `--openidea-*` CSS variables.
 
 ## Requirements
@@ -92,8 +93,8 @@ Open **Settings › Plugins**, find **Avalonia UI** under *Linked for developmen
 
 | Capability | Risk | Why |
 | - | - | - |
-| `project.read` | Low | Locates the `.csproj` owning the `.axaml`, the project root, and new-project scaffolding |
-| `editor.read` | Low | Reads the active `.axaml` document (including unsaved edits) and sends it to the previewer |
+| `project.read` | Low | Locates the `.csproj` owning the `.axaml`, the project root, new-project scaffolding, and ViewModel files for MVVM completion/validation |
+| `editor.read` | Low | Reads the active `.axaml`/C# document (including unsaved edits) for previewing and editor assistance |
 | `process:dotnet` | High | Runs `dotnet build`, `dotnet new` and the Avalonia designer previewer |
 
 `process:dotnet` is resolved to the absolute path of `dotnet` on your `PATH` and pinned by content hash; if the executable changes, OpenIDEA asks for approval again.
@@ -106,6 +107,25 @@ Open **Settings › Plugins**, find **Avalonia UI** under *Linked for developmen
 2. Open any `.axaml` file — the preview appears beside the code automatically.
 3. The first run executes `dotnet build` (seconds to tens of seconds), then starts the previewer and shows the rendered page. Edit the XAML and it refreshes automatically.
 4. Use the layout buttons in the tab strip to hide the editor or the preview, or drag the divider. To use a separate pane instead, run **Avalonia: Preview Current XAML** from Find Action (`Ctrl+Shift+A` / `⌘⇧A`) or click the **Avalonia Preview** icon on the right stripe.
+
+### Get MVVM completion and inline checks
+
+Open a view model that uses `CommunityToolkit.Mvvm`:
+
+```csharp
+public partial class MainViewModel : ObservableObject
+{
+    [ObservableProperty]
+    private string? name;
+
+    [RelayCommand]
+    private async Task SaveAsync() { }
+}
+```
+
+Typing `[` offers the Toolkit attributes and their common variants. Inside `nameof(...)`, or when implementing a hook, completion offers `Name`, `OnNameChanged`, `SaveCommand`, and the `CanExecute` members declared in the file. In `.axaml`, `Command="{Binding …}"` offers generated commands from the project's ViewModels, and a bare `Save` is flagged with a warning suggesting `SaveCommand`.
+
+The provider is intentionally text-based and cached so it stays inside OpenIDEA's editor-provider budget; it does not replace the C# Roslyn language server or `axsg-lsp`.
 
 ### Troubleshooting
 
@@ -173,7 +193,7 @@ AvaloniaOpenIDEA/
 ├─ plugin/                     # OpenIDEA plugin (Rust → wasm32-wasip2)
 │  ├─ plugin.toml              # manifest: id, permissions, commands, view, custom editor
 │  ├─ Cargo.toml / Cargo.lock
-│  ├─ src/lib.rs               # plugin logic (preview session, polling, scaffolding)
+│  ├─ src/lib.rs               # plugin logic (preview session, polling, scaffolding, MVVM providers)
 │  ├─ web/index.html           # preview pane page (single file, no external deps)
 │  ├─ icons/avalonia.svg
 │  ├─ bridge-bin/              # prebuilt .NET bridge, embedded into the wasm
@@ -195,6 +215,7 @@ AvaloniaOpenIDEA/
 - When the design-safe fallback is used (views with DI constructors), code-behind constructors and event handlers are not executed; bindings still work, but events do not fire in the preview.
 - The split preview applies to every `*.axaml` file, including non-Avalonia XAML files in the same folder; those show an error explaining that no Avalonia `.csproj` owns the file. AvaloniaRider features such as theme switching, runnable-assembly selection, debug-previewer and interactive preview are not implemented.
 - After changing C# code, press **Restart** (or run **Avalonia: Restart Preview**) to rebuild. Pure XAML edits need no restart.
+- MVVM completion/validation is a fast text scan, not full semantic analysis. It understands the common `[ObservableProperty]`/`[RelayCommand]` conventions in this document and likely ViewModel files, but it cannot resolve arbitrary generated members from other partial files or complex expressions; Roslyn and `axsg-lsp` remain the source of truth.
 - The first `dotnet build` runs synchronously inside one plugin call, bounded by the 60-second task limit. Very large first-time restores may time out — run `dotnet build` in a terminal once beforehand.
 
 ## License and acknowledgements

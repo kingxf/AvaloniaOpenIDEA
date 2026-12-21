@@ -10,13 +10,21 @@
 //! * **Project scaffolding** — a command that runs `dotnet new` with the official
 //!   Avalonia templates inside the open folder and opens the result in a new window.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use openidea_plugin::diagnostics::DiagnosticsProvider;
 use openidea_plugin::host::{self, Child, Command};
+use openidea_plugin::providers::{
+    CompletionItem, CompletionKind, Document as EditorDocument, Providers,
+};
+use openidea_plugin::text;
 use openidea_plugin::views::{Body, View, ViewEvent, Viewport, Views};
-use openidea_plugin::{Error, Invocation, LogLevel, NotificationLevel, PickItem, Plugin, Project, register_plugin};
+use openidea_plugin::{
+    Diagnostic, Error, Invocation, LogLevel, NotificationLevel, PickItem, Plugin, Position, Project, Range,
+    Severity, register_plugin,
+};
 use serde_json::{Value, json};
 
 /// The right-side tool window.
@@ -40,6 +48,42 @@ const BRIDGE_FILES: [(&str, &[u8]); 4] = [
 struct BuildInfo {
     target_path: String,
     host_app: String,
+}
+
+/// One generated or handwritten member that can be suggested in XAML/C#.
+#[derive(Clone, Debug, Default)]
+struct MvvmMember {
+    name: String,
+    detail: String,
+    is_command: bool,
+}
+
+/// What a lightweight scan of one C# file found. This is deliberately textual:
+/// it never invokes Roslyn inside the tight editor-provider budget.
+#[derive(Clone, Debug, Default)]
+struct MvvmSymbols {
+    properties: Vec<MvvmMember>,
+    commands: Vec<MvvmMember>,
+    hooks: Vec<MvvmMember>,
+    can_execute: Vec<String>,
+    notified_commands: Vec<String>,
+    methods: Vec<String>,
+    manual_commands: Vec<String>,
+    field_naming: Vec<(u32, String)>,
+    partial_type: bool,
+    observable_attribute: bool,
+    relay_attribute: bool,
+    uses_component_model: bool,
+    uses_input: bool,
+    first_generator_line: Option<u32>,
+}
+
+/// Cache of generated MVVM members across the project. Refreshed when the
+/// project generation changes or when a C# provider/diagnostic sees newer text.
+#[derive(Default)]
+struct MvvmIndex {
+    generation: Option<u64>,
+    files: HashMap<String, MvvmSymbols>,
 }
 
 struct Session {
@@ -68,6 +112,8 @@ struct Main {
     active_view: String,
     /// Views that have sent a message at least once (i.e. are mounted).
     seen_views: Vec<String>,
+    /// Cached CommunityToolkit.Mvvm generated members for editor assistance.
+    mvvm: MvvmIndex,
 }
 
 impl Default for Main {
@@ -78,6 +124,7 @@ impl Default for Main {
             builds: HashMap::new(),
             active_view: VIEW.to_string(),
             seen_views: Vec::new(),
+            mvvm: MvvmIndex::default(),
         }
     }
 }
@@ -137,6 +184,290 @@ fn tail(text: &str, max_chars: usize) -> String {
     } else {
         text.chars().skip(count - max_chars).collect()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight CommunityToolkit.Mvvm editor assistance
+//
+// OpenIDEA calls editor providers on every keystroke, with a ~50 ms budget.
+// Everything below is plain text scanning: no Roslyn, no build, no LSP.
+// ---------------------------------------------------------------------------
+
+fn is_ident(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+fn word_prefix(text: &str, offset: usize) -> (usize, &str) {
+    let before = &text[..offset];
+    let mut start = offset;
+    for (i, c) in before.char_indices().rev() {
+        if is_ident(c) {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    (start, &text[start..offset])
+}
+
+fn range_for(text: &str, start: usize, end: usize) -> Range {
+    Range::new(text::position(text, start), text::position(text, end))
+}
+
+fn line_range(text: &str, line: u32) -> Range {
+    let start = text::offset(text, Position::new(line, 0)).unwrap_or(0);
+    let end = text[start..]
+        .find(|c| c == '\n' || c == '\r')
+        .map(|i| start + i)
+        .unwrap_or(text.len());
+    Range::new(text::position(text, start), text::position(text, end))
+}
+
+fn find_range(text: &str, needle: &str) -> Range {
+    let start = text.find(needle).unwrap_or(0);
+    range_for(text, start, start + needle.len())
+}
+
+fn upper_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+    }
+}
+
+/// The Toolkit assumes `lowerCamel`, `_lowerCamel` or `m_lowerCamel` fields.
+fn generated_property_name(field: &str) -> String {
+    let name = field.strip_prefix("m_").unwrap_or(field);
+    upper_first(name.trim_start_matches('_'))
+}
+
+/// `[RelayCommand]` strips a leading `On`, strips a trailing `Async` for async
+/// methods, and appends `Command`. `IncludeCancelCommand` adds `...CancelCommand`.
+fn generated_command_names(method: &str, is_async: bool, include_cancel: bool) -> Vec<String> {
+    let mut base = method;
+    if let Some(rest) = base.strip_prefix("On") {
+        if rest.chars().next().is_some_and(|c| c.is_uppercase()) {
+            base = rest;
+        }
+    }
+    if is_async {
+        if let Some(rest) = base.strip_suffix("Async") {
+            base = rest;
+        }
+    }
+    let command = format!("{base}Command");
+    if include_cancel {
+        vec![command, format!("{base}CancelCommand")]
+    } else {
+        vec![command]
+    }
+}
+
+fn names_in_nameof(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("nameof(") {
+        rest = &rest[i + 7..];
+        let Some(end) = rest.find(')') else { break };
+        let name = rest[..end].trim();
+        if !name.is_empty() {
+            out.push(name.to_string());
+        }
+        rest = &rest[end + 1..];
+    }
+    out
+}
+
+/// Best-effort name of the member declared on a line. Handles fields,
+/// properties (`{ get; set; }`, `=>`) and methods (`Name(...)`).
+fn member_name(line: &str) -> Option<String> {
+    let mut s = line.trim();
+    if let Some(i) = s.find("=>") {
+        s = &s[..i];
+    }
+    if let Some(i) = s.find('{') {
+        s = &s[..i];
+    }
+    if let Some(i) = s.find('(') {
+        s = &s[..i];
+    }
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    let name = tokens
+        .last()?
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, ';' | ',' | ')' | '?'));
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Scan one C# document for MVVM Toolkit generator inputs and generated names.
+fn scan_mvvm(text: &str) -> MvvmSymbols {
+    let mut symbols = MvvmSymbols::default();
+    let mut pending_observable = false;
+    let mut pending_relay = false;
+    let mut pending_cancel = false;
+
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx as u32;
+        let line = raw.trim();
+        let lower = line.to_ascii_lowercase();
+
+        if line.starts_with("using ") {
+            if lower.contains("communitytoolkit.mvvm.componentmodel") {
+                symbols.uses_component_model = true;
+            }
+            if lower.contains("communitytoolkit.mvvm.input") {
+                symbols.uses_input = true;
+            }
+            continue;
+        }
+        if line.is_empty() || line.starts_with("//") || line.starts_with("/*") || line.starts_with('*') {
+            continue;
+        }
+
+        if line.contains("partial class") || line.contains("partial record") || line.contains("partial struct") {
+            symbols.partial_type = true;
+        }
+
+        if line.starts_with("[ObservableProperty")
+            || line.starts_with("[global::CommunityToolkit.Mvvm.ComponentModel.ObservableProperty")
+        {
+            pending_observable = true;
+            symbols.observable_attribute = true;
+            symbols.first_generator_line.get_or_insert(line_no);
+            continue;
+        }
+        if line.starts_with("[NotifyCanExecuteChangedFor") || line.starts_with("[NotifyPropertyChangedFor") {
+            symbols.notified_commands.extend(names_in_nameof(line));
+            continue;
+        }
+        if line.starts_with("[RelayCommand")
+            || line.starts_with("[global::CommunityToolkit.Mvvm.Input.RelayCommand")
+        {
+            pending_relay = true;
+            symbols.relay_attribute = true;
+            symbols.first_generator_line.get_or_insert(line_no);
+            symbols.can_execute.extend(names_in_nameof(line));
+            pending_cancel = lower.contains("includecancelcommand = true");
+            continue;
+        }
+        if line.starts_with('[') {
+            continue;
+        }
+
+        if pending_observable {
+            if let Some(decl) = line.split(';').next() {
+                let decl = decl.split('=').next().unwrap_or(decl).trim();
+                let tokens: Vec<&str> = decl.split_whitespace().collect();
+                if tokens.len() >= 2 {
+                    let field = tokens.last().unwrap().trim_end_matches('?').trim_start_matches("this.");
+                    let ty = tokens[tokens.len() - 2].trim_end_matches('?');
+                    let property = generated_property_name(field);
+                    symbols.properties.push(MvvmMember {
+                        name: property.clone(),
+                        detail: format!("Generated from {field} ({ty}) by [ObservableProperty]"),
+                        is_command: false,
+                    });
+                    symbols.hooks.push(MvvmMember {
+                        name: format!("On{property}Changing"),
+                        detail: format!("Generated partial hook for {property}"),
+                        is_command: false,
+                    });
+                    symbols.hooks.push(MvvmMember {
+                        name: format!("On{property}Changed"),
+                        detail: format!("Generated partial hook for {property}"),
+                        is_command: false,
+                    });
+                    if field.chars().next().is_some_and(|c| c.is_uppercase()) {
+                        symbols.field_naming.push((line_no, field.to_string()));
+                    }
+                }
+            }
+            pending_observable = false;
+            continue;
+        }
+
+        if pending_relay && line.contains('(') {
+            let before = line.split('(').next().unwrap_or(line);
+            if let Some(method) = member_name(before) {
+                let is_async = lower.starts_with("async ") || lower.contains(" async ");
+                for name in generated_command_names(&method, is_async, pending_cancel) {
+                    symbols.commands.push(MvvmMember {
+                        name,
+                        detail: format!("Generated by [RelayCommand] from {method}"),
+                        is_command: true,
+                    });
+                }
+                symbols.methods.push(method);
+            }
+            pending_relay = false;
+            pending_cancel = false;
+            continue;
+        }
+
+        // Handwritten command properties are valid binding targets too.
+        let visible = line.starts_with("public ") || line.starts_with("internal ") || line.starts_with("protected ");
+        if visible && (lower.contains("icommand") || lower.contains("irelaycommand")) {
+            if let Some(name) = member_name(line) {
+                if name.ends_with("Command") {
+                    symbols.manual_commands.push(name);
+                }
+            }
+        }
+        if line.contains('(') && !line.starts_with('[') {
+            if let Some(name) = member_name(line) {
+                symbols.methods.push(name);
+            }
+        }
+    }
+
+    symbols
+}
+
+fn push_completion(
+    items: &mut Vec<CompletionItem>,
+    seen: &mut HashSet<String>,
+    label: String,
+    insert_text: String,
+    kind: CompletionKind,
+    detail: &str,
+    documentation: &str,
+    snippet: bool,
+    replace: Range,
+) {
+    if !seen.insert(label.clone()) {
+        return;
+    }
+    let mut item = CompletionItem::new(&label, kind);
+    item.insert_text = insert_text;
+    item.snippet = snippet;
+    item.replace = Some(replace);
+    item.detail = Some(detail.to_string());
+    item.documentation = Some(documentation.to_string());
+    items.push(item);
+}
+
+fn xaml_data_type(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some(i) = line.find("x:DataType=") else { continue };
+        let rest = &line[i + "x:DataType=".len()..];
+        let Some(quote) = rest.chars().next() else { continue };
+        if quote != '"' && quote != '\'' {
+            continue;
+        }
+        let rest = &rest[quote.len_utf8()..];
+        let end = rest.find(quote).unwrap_or(rest.len());
+        let value = rest[..end].trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn axaml_stem(path: &str) -> String {
+    let name = base_name(path);
+    name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name).to_string()
 }
 
 /// Post a message to one specific web view. The tool window and the custom
@@ -491,6 +822,377 @@ impl Main {
         }
     }
 
+    /// Keep the project-wide cache in sync with the C# text we are already
+    /// looking at. Providers and diagnostics both receive unsaved text.
+    fn update_mvvm_cache(&mut self, doc: &EditorDocument) -> MvvmSymbols {
+        let symbols = scan_mvvm(&doc.text);
+        self.mvvm.files.insert(doc.path.clone(), symbols.clone());
+        symbols
+    }
+
+    /// Generated properties/commands of the ViewModels belonging to an AXAML
+    /// document. The first call indexes likely ViewModel files; later calls
+    /// reuse the cached result until the project generation changes.
+    fn mvvm_symbols_for_document(&mut self, doc: &EditorDocument) -> Vec<MvvmMember> {
+        let Some(project) = host::project_of(&doc.path)
+            .or_else(|| host::projects().ok().and_then(|mut projects| projects.pop()))
+        else {
+            return Vec::new();
+        };
+        if let Some(generation) = project.generation().ok() {
+            if self.mvvm.generation != Some(generation) {
+                self.mvvm.generation = Some(generation);
+                self.mvvm.files.clear();
+            }
+        }
+        if self.mvvm.files.is_empty() {
+            let data_type = xaml_data_type(&doc.text).unwrap_or_default();
+            let stem = axaml_stem(&doc.path);
+            let mut wanted: Vec<String> = Vec::new();
+            if !data_type.is_empty() {
+                wanted.push(data_type.rsplit('.').next().unwrap_or(&data_type).to_ascii_lowercase());
+            }
+            if !stem.is_empty() {
+                wanted.push(format!("{}viewmodel", stem.to_ascii_lowercase()));
+                wanted.push(stem.to_ascii_lowercase());
+            }
+            let files = project.find_files("**/*.cs", 300).unwrap_or_default();
+            let mut selected: Vec<String> = files
+                .iter()
+                .filter(|path| {
+                    let name = base_name(path).to_ascii_lowercase();
+                    name.contains("viewmodel") || wanted.iter().any(|w| name.starts_with(w))
+                })
+                .cloned()
+                .collect();
+            if selected.is_empty() {
+                selected = files.into_iter().take(120).collect();
+            }
+            for path in selected {
+                if self.mvvm.files.contains_key(&path) {
+                    continue;
+                }
+                let text = project
+                    .document(&path)
+                    .map(|d| d.text)
+                    .or_else(|_| project.read_file(&path))
+                    .unwrap_or_default();
+                if text.contains("ObservableProperty")
+                    || text.contains("RelayCommand")
+                    || text.contains("ICommand")
+                    || text.contains("IRelayCommand")
+                {
+                    self.mvvm.files.insert(path, scan_mvvm(&text));
+                }
+            }
+        }
+        let mut members = Vec::new();
+        for symbols in self.mvvm.files.values() {
+            members.extend(symbols.commands.iter().cloned());
+            members.extend(symbols.properties.iter().cloned());
+        }
+        members
+    }
+
+    fn csharp_completion(&mut self, doc: &EditorDocument, at: Position) -> Vec<CompletionItem> {
+        let Some(offset) = text::offset(&doc.text, at) else { return Vec::new() };
+        let (start, prefix) = word_prefix(&doc.text, offset);
+        let replace = range_for(&doc.text, start, offset);
+        let line_start = doc.text[..offset].rfind('\n').map_or(0, |i| i + 1);
+        let line_prefix = &doc.text[line_start..offset];
+        let lower_prefix = prefix.to_ascii_lowercase();
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+
+        let inside_attribute = line_prefix.rfind('[').is_some_and(|i| !line_prefix[i + 1..].contains(']'));
+        let after_nameof = line_prefix.rfind("nameof(").is_some_and(|i| !line_prefix[i..].contains(')'));
+        let after_hook = line_prefix.to_ascii_lowercase().contains("partial void on");
+
+        if inside_attribute
+            || lower_prefix.starts_with("obs")
+            || lower_prefix.starts_with("rel")
+            || lower_prefix.starts_with("not")
+        {
+            let wrap = !inside_attribute;
+            let attributes = [
+                (
+                    "ObservableProperty",
+                    "ObservableProperty",
+                    "Generate a public property with change notification",
+                    "Place on a lowerCamel field in a partial ObservableObject/ObservableValidator. Generates `Name`, `OnNameChanging` and `OnNameChanged`.",
+                ),
+                (
+                    "RelayCommand",
+                    "RelayCommand",
+                    "Generate an IRelayCommand property",
+                    "Place on a method in a partial class. `SaveAsync` becomes `SaveCommand`; `OnSave` becomes `SaveCommand`.",
+                ),
+                (
+                    "NotifyPropertyChangedFor(nameof($1))",
+                    "NotifyPropertyChangedFor(nameof($1))",
+                    "Notify dependent properties",
+                    "Raises PropertyChanged for another property whenever this generated property changes.",
+                ),
+                (
+                    "NotifyCanExecuteChangedFor(nameof($1Command))",
+                    "NotifyCanExecuteChangedFor(nameof($1Command))",
+                    "Refresh a generated command",
+                    "Calls `NotifyCanExecuteChanged()` on the named generated command when this property changes.",
+                ),
+                (
+                    "NotifyDataErrorInfo",
+                    "NotifyDataErrorInfo",
+                    "Validate the generated property",
+                    "Requires ObservableValidator. Runs validation attributes when the generated property changes.",
+                ),
+            ];
+            for (label, insert, detail, documentation) in attributes {
+                let insert_text = if wrap { format!("[{insert}]") } else { insert.to_string() };
+                push_completion(
+                    &mut items,
+                    &mut seen,
+                    label.to_string(),
+                    insert_text,
+                    CompletionKind::Snippet,
+                    detail,
+                    documentation,
+                    insert.contains('$'),
+                    replace,
+                );
+            }
+        }
+
+        let symbols = self.update_mvvm_cache(doc);
+        if after_nameof || after_hook || !prefix.is_empty() {
+            for member in symbols.properties.iter().chain(symbols.commands.iter()) {
+                let insert_text = if after_hook && member.name.starts_with("On") {
+                    format!("{}($1 value)\n{{\n    $0\n}}", member.name)
+                } else {
+                    member.name.clone()
+                };
+                let kind = if member.is_command {
+                    CompletionKind::Property
+                } else if member.name.starts_with("On") {
+                    CompletionKind::Method
+                } else {
+                    CompletionKind::Property
+                };
+                push_completion(
+                    &mut items,
+                    &mut seen,
+                    member.name.clone(),
+                    insert_text,
+                    kind,
+                    &member.detail,
+                    "Generated by the CommunityToolkit.Mvvm source generators in this file.",
+                    after_hook,
+                    replace,
+                );
+            }
+            for member in &symbols.hooks {
+                let insert_text = if after_hook {
+                    format!("{}($1 value)\n{{\n    $0\n}}", member.name)
+                } else {
+                    member.name.clone()
+                };
+                push_completion(
+                    &mut items,
+                    &mut seen,
+                    member.name.clone(),
+                    insert_text,
+                    CompletionKind::Method,
+                    &member.detail,
+                    "Implement this partial method to run code when the generated property changes.",
+                    after_hook,
+                    replace,
+                );
+            }
+            if after_nameof {
+                for name in symbols.can_execute.iter().chain(symbols.methods.iter()) {
+                    push_completion(
+                        &mut items,
+                        &mut seen,
+                        name.clone(),
+                        name.clone(),
+                        CompletionKind::Method,
+                        "Member in this view model",
+                        "Uses a member declared in this file.",
+                        false,
+                        replace,
+                    );
+                }
+            }
+        }
+
+        let extensions = [
+            (
+                "NotifyCanExecuteChanged()",
+                "IRelayCommand extension method",
+                "Invalidates CanExecute so Avalonia re-evaluates the command's enabled state.",
+            ),
+            (
+                "Cancel()",
+                "IAsyncRelayCommand.Cancel",
+                "Requests cancellation of a running async command generated by [RelayCommand].",
+            ),
+            (
+                "ExecuteAsync($1)",
+                "IAsyncRelayCommand.ExecuteAsync",
+                "Executes an async command and returns its Task.",
+            ),
+        ];
+        for (label, detail, documentation) in extensions {
+            if prefix.is_empty() || label.to_ascii_lowercase().starts_with(&lower_prefix) {
+                push_completion(
+                    &mut items,
+                    &mut seen,
+                    label.to_string(),
+                    label.to_string(),
+                    CompletionKind::Method,
+                    detail,
+                    documentation,
+                    label.contains('$'),
+                    replace,
+                );
+            }
+        }
+        items
+    }
+
+    fn axaml_completion(&mut self, doc: &EditorDocument, at: Position) -> Vec<CompletionItem> {
+        let Some(offset) = text::offset(&doc.text, at) else { return Vec::new() };
+        let (start, prefix) = word_prefix(&doc.text, offset);
+        let replace = range_for(&doc.text, start, offset);
+        let line_start = doc.text[..offset].rfind('\n').map_or(0, |i| i + 1);
+        let line_prefix = &doc.text[line_start..offset];
+        let lower_prefix = prefix.to_ascii_lowercase();
+        let binding_start = line_prefix.rfind("{Binding").or_else(|| line_prefix.rfind("{x:Bind"));
+        let in_binding = binding_start.is_some_and(|i| !line_prefix[i..].contains('}'));
+        let members = self.mvvm_symbols_for_document(doc);
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+
+        if in_binding {
+            for member in &members {
+                push_completion(
+                    &mut items,
+                    &mut seen,
+                    member.name.clone(),
+                    member.name.clone(),
+                    CompletionKind::Property,
+                    &member.detail,
+                    "Generated or declared in a ViewModel of this project.",
+                    false,
+                    replace,
+                );
+            }
+        } else {
+            let line_lower = line_prefix.to_ascii_lowercase();
+            if line_lower.contains("command=") || lower_prefix.starts_with("command") {
+                for member in members.iter().filter(|m| m.is_command) {
+                    let insert = format!("Command=\"{{Binding {}}}\"", member.name);
+                    push_completion(
+                        &mut items,
+                        &mut seen,
+                        insert.clone(),
+                        insert,
+                        CompletionKind::Snippet,
+                        &member.detail,
+                        "Binds a control to a generated CommunityToolkit.Mvvm command.",
+                        false,
+                        replace,
+                    );
+                }
+            }
+            if lower_prefix.is_empty() || "button".contains(lower_prefix.as_str()) {
+                let default_command = members
+                    .iter()
+                    .find(|m| m.is_command)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| "SaveCommand".to_string());
+                let insert = format!("<Button Content=\"$2\" Command=\"{{Binding {default_command}}}\" />");
+                push_completion(
+                    &mut items,
+                    &mut seen,
+                    "Avalonia Button with generated command".to_string(),
+                    insert,
+                    CompletionKind::Snippet,
+                    "Button bound to a generated command",
+                    "Inserts an Avalonia Button bound to a Toolkit.MVVM command property.",
+                    true,
+                    replace,
+                );
+            }
+        }
+        items
+    }
+
+    fn axaml_diagnostics(&mut self, doc: &EditorDocument) -> Vec<Diagnostic> {
+        let members = self.mvvm_symbols_for_document(doc);
+        let known: HashSet<String> = members.iter().map(|m| m.name.clone()).collect();
+        if known.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut running = 0usize;
+        for line_with_end in doc.text.split_inclusive('\n') {
+            let line = line_with_end.trim_end_matches(['\n', '\r']);
+            let line_start = running;
+            running += line_with_end.len();
+            let Some(cmd) = line.find("Command=") else { continue };
+            let rest = &line[cmd + "Command=".len()..];
+            let Some(bind) = rest.find("{Binding") else { continue };
+            let after = &rest[bind + "{Binding".len()..];
+            let expr = after.split(['}', ',']).next().unwrap_or("").trim();
+            if expr.is_empty()
+                || expr.contains('.')
+                || expr.contains("ElementName")
+                || expr.contains("StaticResource")
+                || expr.contains("RelativeSource")
+                || expr.contains("x:Static")
+            {
+                continue;
+            }
+            let leading = after.len() - after.trim_start().len();
+            let expr_start = line_start + cmd + "Command=".len() + bind + "{Binding".len() + leading;
+            let range = range_for(&doc.text, expr_start, expr_start + expr.len());
+            if let Some(base) = expr.strip_suffix("Command") {
+                if base.is_empty() || known.contains(expr) {
+                    continue;
+                }
+                if known.contains(&format!("{base}Command")) {
+                    out.push(
+                        Diagnostic::new(
+                            range,
+                            Severity::Warning,
+                            format!("No command named `{expr}` was found; bind to `{base}Command` instead."),
+                        )
+                        .code("AVXAML001"),
+                    );
+                }
+            } else if known.contains(&format!("{expr}Command")) {
+                out.push(
+                    Diagnostic::new(
+                        range,
+                        Severity::Warning,
+                        format!("No command named `{expr}` was found; the Toolkit generates `{expr}Command`."),
+                    )
+                    .code("AVXAML001"),
+                );
+            } else if !known.contains(expr) {
+                out.push(
+                    Diagnostic::new(
+                        range,
+                        Severity::Warning,
+                        format!("No generated or declared command named `{expr}` was found in the project's ViewModels."),
+                    )
+                    .code("AVXAML002"),
+                );
+            }
+        }
+        out
+    }
+
     fn new_project(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
         let Some(project) = ctx.project() else {
             host::notify(
@@ -567,6 +1269,123 @@ impl Main {
         );
         let _ = host::open_project(&new_dir, true);
         Ok(None)
+    }
+}
+
+fn csharp_diagnostics(doc: &EditorDocument) -> Vec<Diagnostic> {
+    let symbols = scan_mvvm(&doc.text);
+    let mut out = Vec::new();
+
+    if symbols.observable_attribute
+        && !symbols.uses_component_model
+        && !doc.text.contains("CommunityToolkit.Mvvm.ComponentModel.ObservableProperty")
+    {
+        out.push(
+            Diagnostic::new(
+                find_range(&doc.text, "[ObservableProperty"),
+                Severity::Warning,
+                "Add `using CommunityToolkit.Mvvm.ComponentModel;` for [ObservableProperty].",
+            )
+            .code("AVMVVM001"),
+        );
+    }
+    if symbols.relay_attribute
+        && !symbols.uses_input
+        && !doc.text.contains("CommunityToolkit.Mvvm.Input.RelayCommand")
+    {
+        out.push(
+            Diagnostic::new(
+                find_range(&doc.text, "[RelayCommand"),
+                Severity::Warning,
+                "Add `using CommunityToolkit.Mvvm.Input;` for [RelayCommand].",
+            )
+            .code("AVMVVM002"),
+        );
+    }
+    if (symbols.observable_attribute || symbols.relay_attribute) && !symbols.partial_type {
+        out.push(
+            Diagnostic::new(
+                line_range(&doc.text, symbols.first_generator_line.unwrap_or(0)),
+                Severity::Warning,
+                "CommunityToolkit.Mvvm generators require a `partial` class. Add `partial` to the class declaration.",
+            )
+            .code("AVMVVM003"),
+        );
+    }
+    for (line, field) in &symbols.field_naming {
+        out.push(
+            Diagnostic::new(
+                line_range(&doc.text, *line),
+                Severity::Hint,
+                format!(
+                    "The Toolkit expects lowerCamel, _lowerCamel or m_lowerCamel fields; `{field}` may generate an unexpected property name."
+                ),
+            )
+            .code("AVMVVM004"),
+        );
+    }
+
+    let mut known_members: HashSet<String> = HashSet::new();
+    for member in symbols.properties.iter().chain(symbols.commands.iter()).chain(symbols.hooks.iter()) {
+        known_members.insert(member.name.clone());
+    }
+    for method in &symbols.methods {
+        known_members.insert(method.clone());
+    }
+    for can_execute in &symbols.can_execute {
+        if !known_members.contains(can_execute) {
+            out.push(
+                Diagnostic::new(
+                    find_range(&doc.text, can_execute),
+                    Severity::Warning,
+                    format!("`{can_execute}` is used as CanExecute but is not declared in this file."),
+                )
+                .code("AVMVVM005"),
+            );
+        }
+    }
+
+    let known_commands: HashSet<String> = symbols
+        .commands
+        .iter()
+        .map(|m| m.name.clone())
+        .chain(symbols.manual_commands.iter().cloned())
+        .collect();
+    for command in &symbols.notified_commands {
+        if !known_commands.contains(command) {
+            out.push(
+                Diagnostic::new(
+                    find_range(&doc.text, command),
+                    Severity::Warning,
+                    format!("`{command}` is not a generated or declared command in this file."),
+                )
+                .code("AVMVVM006"),
+            );
+        }
+    }
+    out
+}
+
+impl Providers for Main {
+    fn completion(&mut self, doc: &EditorDocument, at: Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
+        match doc.language.as_str() {
+            "csharp" | "cs" => self.csharp_completion(doc, at),
+            "axaml" | "xaml" => self.axaml_completion(doc, at),
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl DiagnosticsProvider for Main {
+    fn diagnostics(&mut self, doc: &EditorDocument) -> Vec<Diagnostic> {
+        match doc.language.as_str() {
+            "csharp" | "cs" => {
+                let _ = self.update_mvvm_cache(doc);
+                csharp_diagnostics(doc)
+            }
+            "axaml" | "xaml" => self.axaml_diagnostics(doc),
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -664,7 +1483,7 @@ impl Views for Main {
     }
 }
 
-register_plugin!(Main, views);
+register_plugin!(Main, views, providers, diagnostics);
 
 #[cfg(test)]
 mod tests {
@@ -687,5 +1506,61 @@ mod tests {
         let info = parse_props(json, r"D:\src\App\App.csproj").expect("properties");
         assert!(info.target_path.ends_with("App.dll"));
         assert!(info.host_app.ends_with("Avalonia.Designer.HostApp.dll"));
+    }
+
+    #[test]
+    fn relay_command_names_follow_source_generator_rules() {
+        assert_eq!(generated_command_names("GreetUser", false, false), ["GreetUserCommand"]);
+        assert_eq!(generated_command_names("GreetUserAsync", true, false), ["GreetUserCommand"]);
+        assert_eq!(generated_command_names("OnSave", false, false), ["SaveCommand"]);
+        assert_eq!(
+            generated_command_names("DoWorkAsync", true, true),
+            ["DoWorkCommand", "DoWorkCancelCommand"]
+        );
+    }
+
+    #[test]
+    fn scans_mvvm_toolkit_generated_members() {
+        let source = r#"
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+
+public partial class MainViewModel : ObservableObject
+{
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(SaveCommand))]
+    private string? name;
+
+    [RelayCommand(CanExecute = nameof(CanSave))]
+    private async Task SaveAsync() { }
+
+    [RelayCommand(IncludeCancelCommand = true)]
+    private async Task DoWorkAsync(CancellationToken token) { }
+}
+"#;
+        let symbols = scan_mvvm(source);
+        assert!(symbols.partial_type);
+        assert!(symbols.uses_component_model);
+        assert!(symbols.uses_input);
+        assert!(symbols.properties.iter().any(|m| m.name == "Name"));
+        assert!(symbols.hooks.iter().any(|m| m.name == "OnNameChanged"));
+        assert!(symbols.commands.iter().any(|m| m.name == "SaveCommand"));
+        assert!(symbols.commands.iter().any(|m| m.name == "DoWorkCancelCommand"));
+        assert!(symbols.can_execute.iter().any(|n| n == "CanSave"));
+        assert!(symbols.notified_commands.iter().any(|n| n == "SaveCommand"));
+    }
+
+    #[test]
+    fn warns_when_mvvm_generators_need_using_or_partial() {
+        let source = "public class MainViewModel\n{\n    [ObservableProperty]\n    private string? name;\n}\n";
+        let doc = EditorDocument {
+            path: "/p/MainViewModel.cs".into(),
+            language: "csharp".into(),
+            version: 1,
+            text: source.into(),
+        };
+        let diagnostics = csharp_diagnostics(&doc);
+        assert!(diagnostics.iter().any(|d| d.code.as_deref() == Some("AVMVVM001")));
+        assert!(diagnostics.iter().any(|d| d.code.as_deref() == Some("AVMVVM003")));
     }
 }

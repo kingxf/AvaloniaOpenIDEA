@@ -146,16 +146,20 @@ fn post_error(view: &str, text: &str) {
     post(view, json!({ "op": "error", "message": text }));
 }
 
+/// The plugin's private directory is created by the host, but `write_bytes`
+/// cannot create intermediate directories. Keep the bridge files directly in
+/// it instead of a `bridge/` subfolder.
 fn bridge_dir() -> Result<String, Error> {
-    Ok(join(&host::fs::plugin_dir()?, "bridge"))
+    host::fs::plugin_dir()
 }
 
 fn ensure_bridge(dir: &str) -> Result<(), Error> {
     for (name, bytes) in BRIDGE_FILES {
         let path = join(dir, name);
-        let up_to_date = host::fs::read_bytes(&path).map(|b| b.len() == bytes.len()).unwrap_or(false);
+        let up_to_date = host::fs::read_bytes(&path).map(|b| b.as_slice() == bytes).unwrap_or(false);
         if !up_to_date {
-            host::fs::write_bytes(&path, bytes)?;
+            host::fs::write_bytes(&path, bytes)
+                .map_err(|e| Error::Failed(format!("Cannot write the embedded bridge file {path}: {e}")))?;
         }
     }
     Ok(())

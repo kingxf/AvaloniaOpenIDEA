@@ -1,0 +1,10 @@
+{
+  "properties": {
+    "preview.enabled": {
+      "type": "boolean",
+      "title": "Enable live preview",
+      "description": "Open the Avalonia Preview tab beside .axaml files, build and run the Avalonia designer previewer. Turn this off to close the preview tab completely (no preview area is shown on the right) and stop all previewer processes, builds and preview errors while keeping completion, diagnostics, navigation, new files and new projects. Turn it back on and focus an .axaml file to reopen the preview in the saved layout.",
+      "default": true
+    }
+  }
+}

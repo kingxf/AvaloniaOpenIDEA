@@ -18,7 +18,11 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Avalonia.Remote.Protocol;
 using Avalonia.Remote.Protocol.Designer;
+using Avalonia.Remote.Protocol.Input;
 using Avalonia.Remote.Protocol.Viewport;
+using ProtocolKey = Avalonia.Remote.Protocol.Input.Key;
+using ProtocolMouseButton = Avalonia.Remote.Protocol.Input.MouseButton;
+using ProtocolPixelFormat = Avalonia.Remote.Protocol.Viewport.PixelFormat;
 
 namespace AvaloniaPreviewBridge;
 
@@ -36,13 +40,16 @@ internal static class Program
     private static Process? _host;
     private static string _currentXaml = "";
     private static int _frameSeq;
-    private static volatile bool _updating;
-    private static readonly StringBuilder HostLog = new();
+    private static readonly StringBuilder HostErrorTail = new();
     private static string _relXamlPath = "";
     private static string _xamlPath = "";
     private static string _originalXaml = "";
     private static bool _designSafe;
     private static int _suppressedUnderflows;
+    private static double _viewportWidth = -1;
+    private static double _viewportHeight = -1;
+    // Bumped for every UpdateXaml, so a scheduled repaint belongs to the latest load.
+    private static int _loadSerial;
 
     // Avalonia's runtime XAML compiler instantiates the x:Class type through its
     // parameterless constructor. Views that use DI constructors make XamlX emit
@@ -105,9 +112,17 @@ internal static class Program
     {
         // The plugin talks to us with UTF-8 JSON lines on stdin/stdout. On Windows
         // Console.In otherwise uses the OEM code page, which turns a UTF-8 BOM
-        // into "ï»¿" and corrupts non-ASCII XAML text.
-        Console.InputEncoding = new UTF8Encoding(false);
-        Console.OutputEncoding = new UTF8Encoding(false);
+        // into "ï»¿" and corrupts non-ASCII XAML text. Some Unix consoles reject
+        // changing the encodings; there UTF-8 is already the default.
+        try
+        {
+            Console.InputEncoding = new UTF8Encoding(false);
+            Console.OutputEncoding = new UTF8Encoding(false);
+        }
+        catch (Exception)
+        {
+            // Keep the platform default encoding.
+        }
 
         string? hostApp = null;
         var width = 900.0;
@@ -143,8 +158,18 @@ internal static class Program
                 _xamlProjectPath = "/" + _relXamlPath;
             _originalXaml = File.ReadAllText(_xamlPath).TrimStart('\uFEFF');
             _currentXaml = _originalXaml;
-            _appPath = Path.GetFullPath(_appPath);
-            hostApp = Path.GetFullPath(hostApp);
+            _appPath = ResolveToolPath(_appPath, _projectDir);
+            hostApp = ResolveToolPath(hostApp, _projectDir);
+            if (!File.Exists(hostApp))
+            {
+                Emit(new { type = "fatal", message = $"Avalonia designer previewer not found: {hostApp}" });
+                return 2;
+            }
+            if (!File.Exists(_appPath))
+            {
+                Emit(new { type = "fatal", message = $"Compiled application not found: {_appPath}" });
+                return 2;
+            }
 
             var port = FreePort();
             var transport = new BsonTcpTransport();
@@ -181,6 +206,9 @@ internal static class Program
                             if (doc.RootElement.TryGetProperty("width", out var wEl) && doc.RootElement.TryGetProperty("height", out var hEl))
                                 SendViewport(wEl.GetDouble(), hEl.GetDouble());
                             break;
+                        case "input":
+                            HandleInput(doc.RootElement);
+                            break;
                         case "quit":
                             Shutdown();
                             return 0;
@@ -203,6 +231,39 @@ internal static class Program
         }
     }
 
+    /// <summary>
+    /// Normalizes a path returned by MSBuild. On Unix MSBuild can still hand
+    /// back backslashes from Avalonia's .props file
+    /// (<c>.../buildTransitive/\..\tools\net8.0\designer\...</c>), which Unix
+    /// runtimes do not treat as directory separators.
+    /// </summary>
+    private static string ResolveToolPath(string path, string baseDir)
+    {
+        path = path.Trim().Trim('"');
+        if (Path.DirectorySeparatorChar == '/')
+            path = path.Replace('\\', '/');
+        if (!Path.IsPathRooted(path) && baseDir.Length > 0)
+            path = Path.Combine(baseDir, path);
+        return Path.GetFullPath(path);
+    }
+
+    /// <summary>
+    /// The dotnet executable running this bridge. Passing its absolute path to
+    /// HostApp works on macOS/Linux where a GUI-launched IDE's PATH may not
+    /// contain the dotnet installation directory.
+    /// </summary>
+    private static string DotnetExecutable()
+    {
+        var processPath = Environment.ProcessPath;
+        if (!string.IsNullOrEmpty(processPath))
+        {
+            var name = Path.GetFileNameWithoutExtension(processPath);
+            if (string.Equals(name, "dotnet", StringComparison.OrdinalIgnoreCase))
+                return processPath;
+        }
+        return "dotnet";
+    }
+
     private static int FreePort()
     {
         var l = new TcpListener(IPAddress.Loopback, 0);
@@ -220,7 +281,7 @@ internal static class Program
         var depsFile = Path.Combine(appDir, name + ".deps.json");
         var sessionId = Guid.NewGuid().ToString();
 
-        var psi = new ProcessStartInfo("dotnet")
+        var psi = new ProcessStartInfo(DotnetExecutable())
         {
             WorkingDirectory = Directory.Exists(_projectDir) ? _projectDir : appDir,
             RedirectStandardOutput = true,
@@ -229,6 +290,12 @@ internal static class Program
             UseShellExecute = false,
             CreateNoWindow = true,
         };
+        if (!OperatingSystem.IsWindows())
+        {
+            // HostApp logs are UTF-8 on Unix; decode them as such.
+            psi.StandardOutputEncoding = new UTF8Encoding(false);
+            psi.StandardErrorEncoding = new UTF8Encoding(false);
+        }
         psi.ArgumentList.Add("exec");
         if (File.Exists(runtimeConfig))
         {
@@ -256,11 +323,21 @@ internal static class Program
         };
         host.ErrorDataReceived += (_, e) =>
         {
-            if (e.Data is { Length: > 0 }) Log("host!: " + e.Data);
+            if (e.Data is not { Length: > 0 }) return;
+            Log("host!: " + e.Data);
+            lock (HostErrorTail)
+            {
+                HostErrorTail.AppendLine(e.Data);
+                if (HostErrorTail.Length > 4000)
+                    HostErrorTail.Remove(0, HostErrorTail.Length - 4000);
+            }
         };
         host.Exited += (_, _) =>
         {
-            Emit(new { type = "host-exited", code = SafeExitCode(host) });
+            string detail;
+            lock (HostErrorTail)
+                detail = HostErrorTail.ToString().Trim();
+            Emit(new { type = "host-exited", code = SafeExitCode(host), detail });
         };
         _host = host;
         host.Start();
@@ -328,6 +405,7 @@ internal static class Program
                 else
                 {
                     Emit(new { type = "ok" });
+                    ScheduleRepaint(_loadSerial);
                 }
                 break;
             case FrameMessage frame:
@@ -342,8 +420,113 @@ internal static class Program
                 Send(new FrameReceivedMessage { SequenceId = frame.SequenceId });
                 break;
             case RequestViewportResizeMessage resize:
-                Log($"host requested viewport {resize.Width}x{resize.Height}");
+                if (Math.Abs(resize.Width - _viewportWidth) > 0.01 || Math.Abs(resize.Height - _viewportHeight) > 0.01)
+                {
+                    _viewportWidth = resize.Width;
+                    _viewportHeight = resize.Height;
+                    Log($"host requested viewport {resize.Width}x{resize.Height}");
+                    Emit(new { type = "viewport", width = resize.Width, height = resize.Height });
+                }
                 break;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Input forwarding: the IDE's preview page sends pointer/keyboard events
+    // and the host app feeds them to Avalonia's input pipeline, so controls
+    // (buttons, text boxes, scrolling, keyboard navigation) behave like the
+    // running application instead of a static picture.
+    // -----------------------------------------------------------------------
+
+    private static double Number(JsonElement el, string name, double fallback = 0)
+    {
+        return el.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number
+            ? value.GetDouble()
+            : fallback;
+    }
+
+    private static InputModifiers[] ParseModifiers(JsonElement el)
+    {
+        if (!el.TryGetProperty("modifiers", out var mods) || mods.ValueKind != JsonValueKind.Array)
+            return Array.Empty<InputModifiers>();
+        var list = new List<InputModifiers>();
+        foreach (var item in mods.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.String &&
+                Enum.TryParse<InputModifiers>(item.GetString(), ignoreCase: true, out var parsed))
+                list.Add(parsed);
+        }
+        return list.ToArray();
+    }
+
+    private static ProtocolMouseButton ParseButton(JsonElement el)
+    {
+        var name = el.TryGetProperty("button", out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+        return name?.ToLowerInvariant() switch
+        {
+            "left" => ProtocolMouseButton.Left,
+            "right" => ProtocolMouseButton.Right,
+            "middle" => ProtocolMouseButton.Middle,
+            _ => ProtocolMouseButton.None,
+        };
+    }
+
+    private static void HandleInput(JsonElement el)
+    {
+        var kind = el.TryGetProperty("kind", out var kindEl) ? kindEl.GetString() : null;
+        var x = Number(el, "x");
+        var y = Number(el, "y");
+        var modifiers = ParseModifiers(el);
+        switch (kind)
+        {
+            case "pointerMove":
+                Send(new PointerMovedEventMessage { X = x, Y = y, Modifiers = modifiers });
+                break;
+            case "pointerDown":
+                Send(new PointerPressedEventMessage { X = x, Y = y, Button = ParseButton(el), Modifiers = modifiers });
+                break;
+            case "pointerUp":
+                Send(new PointerReleasedEventMessage { X = x, Y = y, Button = ParseButton(el), Modifiers = modifiers });
+                break;
+            case "wheel":
+                Send(new ScrollEventMessage
+                {
+                    X = x,
+                    Y = y,
+                    DeltaX = Number(el, "dx"),
+                    DeltaY = Number(el, "dy"),
+                    Modifiers = modifiers,
+                });
+                break;
+            case "keyDown":
+            case "keyUp":
+            {
+                var keyName = el.TryGetProperty("key", out var keyEl) ? keyEl.GetString() : null;
+                var physicalName = el.TryGetProperty("physicalKey", out var pkEl) ? pkEl.GetString() : null;
+                Enum.TryParse<ProtocolKey>(keyName, ignoreCase: true, out var key);
+                Enum.TryParse<PhysicalKey>(physicalName, ignoreCase: true, out var physical);
+                var symbol = el.TryGetProperty("keySymbol", out var symEl) && symEl.ValueKind == JsonValueKind.String
+                    ? symEl.GetString()
+                    : null;
+                Send(new KeyEventMessage
+                {
+                    IsDown = kind == "keyDown",
+                    Key = key,
+                    PhysicalKey = physical,
+                    KeySymbol = symbol,
+                    Modifiers = modifiers,
+                });
+                break;
+            }
+            case "text":
+            {
+                var text = el.TryGetProperty("text", out var textEl) ? textEl.GetString() : null;
+                if (!string.IsNullOrEmpty(text))
+                    Send(new TextInputEventMessage { Text = text, Modifiers = modifiers });
+                break;
+            }
         }
     }
 
@@ -360,11 +543,35 @@ internal static class Program
 
     private static void SendUpdate()
     {
+        _loadSerial++;
         Send(new UpdateXamlMessage
         {
             Xaml = _currentXaml,
             AssemblyPath = _appPath,
             XamlFileProjectPath = _xamlProjectPath,
+        });
+    }
+
+    // The first picture after a page load can be captured before the visual tree
+    // has painted its content (blank/transparent). Asking for one more frame
+    // shortly after the load result produces the real page without reloading the
+    // XAML, so switching pages never leaves the preview blank.
+    private static void ScheduleRepaint(int serial)
+    {
+        var viewportWidth = _viewportWidth > 0 ? _viewportWidth : 900;
+        var viewportHeight = _viewportHeight > 0 ? _viewportHeight : 640;
+        Task.Run(async () =>
+        {
+            await Task.Delay(140);
+            if (serial != _loadSerial || _connection is null)
+                return;
+            Send(new ClientViewportAllocatedMessage
+            {
+                Width = viewportWidth,
+                Height = viewportHeight,
+                DpiX = 96,
+                DpiY = 96,
+            });
         });
     }
 

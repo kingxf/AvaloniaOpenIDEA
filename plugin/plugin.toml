@@ -1,16 +1,20 @@
 id = "kingxf.avalonia"
 name = "Avalonia UI"
-version = "0.1.0"
+version = "0.1.8"
 description = """
-Develop Avalonia applications inside OpenIDEA: create projects from the official Avalonia templates, add Avalonia files from the New menu, preview any `.axaml` file live beside your code, and get lightweight CommunityToolkit.MVVM completion and validation while you type.
+Develop Avalonia applications inside OpenIDEA: create projects from the official Avalonia templates, add Avalonia files from the New menu (User Control and Window create both `.axaml` and `.axaml.cs`), preview any `.axaml` file live beside your code, and get lightweight CommunityToolkit.MVVM completion and validation while you type.
 
-**Preview**: opening an `.axaml` file shows the **Avalonia Preview** beside the text editor automatically. Use the layout switch in the tab strip to choose Editor Only, Editor and Avalonia Preview, or Avalonia Preview Only. The **Avalonia Preview** tool window is also available from the right side bar. Every change is sent to Avalonia's own designer previewer (`Avalonia.Designer.HostApp` from your project's NuGet packages), so the picture you see is rendered by the same engine and version your app uses. XAML errors are shown in the preview pane without leaving the editor.
+**Preview**: opening or focusing an `.axaml` file opens **Avalonia Preview** in a plugin tab beside it automatically. Use the **Editor / Split / Preview** buttons in the preview toolbar (or **Avalonia: Preview Layout…**) to choose Editor Only, Editor and Preview, or Preview Only. That layout choice is remembered globally: new tabs, other projects, new windows and restarts all start in the last layout you selected. Every change is sent to Avalonia's own designer previewer (`Avalonia.Designer.HostApp` from your project's NuGet packages), so the picture you see is rendered by the same engine and version your app uses. The preview is **interactive**: click, type, scroll and use the keyboard inside it and the events drive the running Avalonia controls just like the app. Switching to another `.axaml` file re-renders the preview automatically. XAML errors are shown in the preview pane without leaving the editor.
+
+**Preview switch**: in **Settings › Plugins › Avalonia UI** you can turn **Enable live preview** off (or run **Avalonia: Preview Settings…**). The preview tab closes completely, so no preview area is shown on the right and no previewer processes or builds run; completion, diagnostics, Go to Definition, new files, new projects and the XAML language server keep working. Turn the switch back on and focus an `.axaml` file (or run **Avalonia: Preview Current XAML**) to bring the preview back in the saved layout.
 
 **MVVM assistance**: C# and `.axaml` editors get fast, text-based completion for CommunityToolkit.MVVM patterns: `[ObservableProperty]`, `[RelayCommand]`, generated property/command names, partial hooks such as `OnNameChanged`, and command extension methods. Common mistakes such as a missing `using`, a non-partial view model, or binding to `Save` instead of `SaveCommand` are reported inline. Full Control/property navigation is still provided by the external `axsg-lsp` language server.
 
+**New files**: right-click a folder in the Project view and choose **Avalonia › New User Control** or **Avalonia › New Window**. Both files are generated with the namespace inferred from the `.csproj` `RootNamespace` and the selected folder, just like creating a C# class. The plugin also installs the `axsg-lsp` language server automatically after startup when the .NET SDK is available.
+
 **New project**: run **Avalonia: New Project…** inside an open folder to scaffold an Avalonia App, MVVM App or cross-platform solution with `dotnet new` and open it in a new window.
 
-Requirements: the .NET SDK on `PATH` (the `dotnet` program), and an Avalonia project that restores from NuGet.
+Requirements: the .NET SDK 10.0 on `PATH` (the `dotnet` program), an Avalonia project that restores from NuGet, and Windows 10 (22H2) or newer, Linux, or macOS. The bundled preview bridge targets .NET 10 and rolls forward to newer runtime versions.
 """
 authors = ["kingxf"]
 homepage = "https://github.com/kingxf/AvaloniaOpenIDEA"
@@ -21,19 +25,23 @@ engines.openidea = "^1.24"
 wasm = "dist/plugin.wasm"
 activation = [
     "on-command:*",
-    "on-view:preview",
-    "on-view:preview-editor",
+    "on-startup-finished",
+    "on-event:editor-focused",
+    "on-event:file-opened",
+    "on-event:settings-changed",
     "on-language:axaml",
     "on-language:csharp",
 ]
 
 [capabilities]
-required = ["project.read", "editor.read", "process:dotnet"]
+required = ["project.read", "project.write", "editor.read", "process:dotnet", "events"]
 
 [capabilities.reasons]
-"project.read" = "Finds the .csproj that owns the XAML file being previewed, locates the open project for scaffolding, and reads ViewModel C# files for MVVM completion and validation."
-"editor.read" = "Reads the active .axaml document, including unsaved edits, and sends its text to the previewer."
-"process:dotnet" = "Runs dotnet build, dotnet new and Avalonia's designer previewer so XAML can be compiled and rendered."
+"project.read" = "Finds the .csproj that owns the XAML file being previewed, locates the open project for scaffolding, reads ViewModel C# files, and infers the namespace of new Avalonia files."
+"project.write" = "Creates the paired .axaml and .axaml.cs files when a User Control or Window is added from the Project view."
+"editor.read" = "Reads the active .axaml/C# document, including unsaved edits, for previewing and editor assistance."
+"process:dotnet" = "Runs dotnet build, dotnet new, Avalonia's designer previewer, and installs the XAML language server."
+"events" = "Follows the focused/opened .axaml editor to open and update the preview tab for that page, and reacts when the Enable live preview setting changes."
 
 [[contributes.commands]]
 id = "preview"
@@ -51,51 +59,88 @@ id = "new-project"
 title = "Avalonia: New Project…"
 category = "Avalonia"
 
-[[contributes.views]]
+[[contributes.commands]]
+id = "new-user-control"
+title = "Avalonia: New User Control"
+category = "Avalonia"
+
+[[contributes.commands]]
+id = "new-window"
+title = "Avalonia: New Window"
+category = "Avalonia"
+
+[[contributes.commands]]
+id = "preview-layout"
+title = "Avalonia: Preview Layout…"
+category = "Avalonia"
+
+[[contributes.commands]]
+id = "preview-settings"
+title = "Avalonia: Preview Settings…"
+category = "Avalonia"
+
+[contributes.settings]
+schema = "settings.schema.json"
+
+# The live preview is a plugin-managed web tab: the plugin opens it beside the
+# active .axaml editor, remembers the chosen layout globally, and closes it
+# completely when the preview is switched off or set to Editor Only.
+[[contributes.webTabs]]
 id = "preview"
 title = "Avalonia Preview"
 icon = "icons/avalonia.svg"
-location = "right"
 web = "web/index.html"
+restorable = false
 
-[[contributes.customEditors]]
-id = "preview-editor"
-title = "Avalonia Preview"
-patterns = ["*.axaml"]
-priority = "default"
-layout = "split"
-web = "web/index.html"
-
-# Fast, text-based CommunityToolkit.MVVM completion and inline validation.
+# Fast, text-based CommunityToolkit.MVVM completion and inline validation,
+# plus Go to Definition for AXAML bindings, handlers and types.
 [[contributes.providers]]
-kinds = ["completion", "diagnostics"]
+kinds = ["completion", "diagnostics", "definition"]
 languages = ["axaml", "csharp"]
 
+# All Avalonia actions live in the Avalonia submenu of the Project view context menu.
 [[contributes.menus]]
-menu = "customEditor.toolbar"
-view = "preview-editor"
+menu = "projectView.context"
+command = "new-user-control"
+submenu = "Avalonia"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "new-window"
+submenu = "Avalonia"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "preview"
+submenu = "Avalonia"
+
+[[contributes.menus]]
+menu = "projectView.context"
 command = "restart-preview"
+submenu = "Avalonia"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "new-project"
+submenu = "Avalonia"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "preview-layout"
+submenu = "Avalonia"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "preview-settings"
+submenu = "Avalonia"
 
 # Avalonia file templates contributed to the IDE's Add > File menu.
-[[contributes.fileTemplates]]
-id = "avalonia-user-control"
-name = "Avalonia User Control"
-extension = "axaml"
-path = "templates/user-control.axaml"
-variables = [{ name = "NAMESPACE", prompt = "Namespace for x:Class (e.g. MyApp.Views)" }]
-
+# User Control and Window are commands instead, because they create both files.
 [[contributes.fileTemplates]]
 id = "avalonia-templated-control"
 name = "Avalonia Templated Control"
 extension = "cs"
 path = "templates/templated-control.cs"
-
-[[contributes.fileTemplates]]
-id = "avalonia-window"
-name = "Avalonia Window"
-extension = "axaml"
-path = "templates/window.axaml"
-variables = [{ name = "NAMESPACE", prompt = "Namespace for x:Class (e.g. MyApp.Views)" }]
 
 [[contributes.fileTemplates]]
 id = "avalonia-resource-dictionary"

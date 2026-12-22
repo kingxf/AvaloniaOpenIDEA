@@ -17,3 +17,15 @@ bridge/out/
 *.log
 .DS_Store
 Thumbs.db
+
+# Local agent notes and scratch build directories
+.workbuddy/
+plugin/target-test/
+tools/**/bin/
+tools/**/obj/
+
+# Local agent notes and scratch build directories
+.workbuddy/
+plugin/target-test/
+tools/**/bin/
+tools/**/obj/

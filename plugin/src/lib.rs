@@ -1,12 +1,14 @@
 //! Avalonia UI for OpenIDEA.
 //!
 //! Two things live here:
-//! * **Live preview** — two web views poll this plugin: the **Avalonia Preview** tool
-//!   window and the split custom editor opened for every `.axaml` file. The plugin reads
-//!   the active document, starts a small .NET bridge (`AvaloniaPreviewBridge`) which
-//!   speaks Avalonia's designer protocol to the `Avalonia.Designer.HostApp` that ships
-//!   inside the project's own Avalonia NuGet package, and forwards rendered PNG frames to
-//!   whichever view asked for them.
+//! * **Live preview** — a plugin web tab (`[[contributes.webTabs]]`) opened beside the
+//!   active `.axaml` file polls this plugin. The plugin reads the active document, starts
+//!   a small .NET bridge (`AvaloniaPreviewBridge`) which speaks Avalonia's designer
+//!   protocol to the `Avalonia.Designer.HostApp` that ships inside the project's own
+//!   Avalonia NuGet package, and forwards rendered PNG frames to the preview tab. The
+//!   plugin owns the tab's layout (Editor Only / Editor and Preview / Preview Only):
+//!   the choice is stored globally in its private directory and turning the preview off
+//!   simply closes the tab, so no preview pane remains on the right.
 //! * **Project scaffolding** — a command that runs `dotnet new` with the official
 //!   Avalonia templates inside the open folder and opens the result in a new window.
 
@@ -20,17 +22,24 @@ use openidea_plugin::providers::{
     CompletionItem, CompletionKind, Document as EditorDocument, Providers,
 };
 use openidea_plugin::text;
-use openidea_plugin::views::{Body, View, ViewEvent, Viewport, Views};
-use openidea_plugin::{
-    Diagnostic, Error, Invocation, LogLevel, NotificationLevel, PickItem, Plugin, Position, Project, Range,
-    Severity, register_plugin,
+use openidea_plugin::views::{
+    Body, TabPlacement, View, ViewEvent, Viewport, Views, WebTab, WebTabPatch,
 };
+use openidea_plugin::{
+    Context, Diagnostic, Error, Event, EventKind, FileKind, Invocation, Location, LogLevel,
+    NotificationLevel, PickItem, Plugin, Position, Project, Range, Severity, register_plugin,
+};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// The right-side tool window.
-const VIEW: &str = "preview";
-/// The split custom editor opened for every `.axaml` file.
-const EDITOR_VIEW: &str = "preview-editor";
+/// `[[contributes.webTabs]]` id and the per-window key of the single preview tab.
+const PREVIEW_TAB_ID: &str = "preview";
+const PREVIEW_TAB_KEY: &str = "preview";
+const PREVIEW_TAB_TITLE: &str = "Avalonia Preview";
+/// File in the plugin's private directory remembering the last layout globally.
+const LAYOUT_FILE: &str = "preview-layout.txt";
+/// Timer event used to reopen the preview tab after closing it to change editor groups.
+const PREVIEW_RELAYOUT_TIMER: &str = "preview-relayout";
 
 /// The .NET bridge, compiled ahead of time and embedded into the Wasm component.
 /// On first use it is written to the plugin's private directory and run with `dotnet`.
@@ -56,6 +65,10 @@ struct MvvmMember {
     name: String,
     detail: String,
     is_command: bool,
+    /// 0-based line of the source declaration (field for generated members).
+    line: u32,
+    /// UTF-16 column of the name on that line.
+    column: u32,
 }
 
 /// What a lightweight scan of one C# file found. This is deliberately textual:
@@ -65,6 +78,10 @@ struct MvvmSymbols {
     properties: Vec<MvvmMember>,
     commands: Vec<MvvmMember>,
     hooks: Vec<MvvmMember>,
+    /// Handwritten members (properties, fields, methods) with their positions.
+    declarations: Vec<MvvmMember>,
+    /// Types declared in the file (class, record, struct, interface).
+    types: Vec<MvvmMember>,
     can_execute: Vec<String>,
     notified_commands: Vec<String>,
     methods: Vec<String>,
@@ -78,12 +95,45 @@ struct MvvmSymbols {
     first_generator_line: Option<u32>,
 }
 
+/// Avalonia API metadata used as a metadata-as-source fallback for XAML
+/// controls and attributes (generated from the referenced Avalonia assemblies).
+#[derive(Clone, Debug, Deserialize)]
+struct MetadataMember {
+    /// `P` property, `F` field, `E` event, `M` method.
+    k: String,
+    n: String,
+    s: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct MetadataType {
+    /// Full type name, e.g. `Avalonia.Controls.Button`.
+    n: String,
+    /// Short type name.
+    s: String,
+    /// Base type full name (empty for `System.Object`).
+    b: String,
+    /// `class`, `struct`, `interface` or `enum`.
+    k: String,
+    m: Vec<MetadataMember>,
+}
+
 /// Cache of generated MVVM members across the project. Refreshed when the
 /// project generation changes or when a C# provider/diagnostic sees newer text.
 #[derive(Default)]
 struct MvvmIndex {
     generation: Option<u64>,
     files: HashMap<String, MvvmSymbols>,
+}
+
+/// One rendered picture produced by the bridge.
+#[derive(Clone)]
+struct Frame {
+    seq: u32,
+    width: u32,
+    height: u32,
+    /// `data:image/png;base64,...`, ready for an `<img>`.
+    data: String,
 }
 
 struct Session {
@@ -93,40 +143,139 @@ struct Session {
     session_dir: String,
     child: Child,
     buf: String,
+    /// Tail of the bridge's stderr, used to explain an early exit (for example
+    /// a missing .NET 10 runtime on a machine with an older .NET installation).
+    stderr_tail: String,
     /// Document version last sent to the previewer.
     version: Option<u64>,
-    /// Latest frame produced by the bridge: `(seq, data URI)`. Kept so a newly
-    /// mounted view (tool window or custom editor) can be sent the current
-    /// picture immediately with `hello`.
-    last_frame: Option<(u32, String)>,
-    /// Last frame sequence already delivered to each web view, so the same
-    /// frame is not posted twice to one view.
-    sent_seq: HashMap<String, u32>,
+    /// Latest frame produced by the bridge. Kept so the preview tab can show the
+    /// current picture immediately after it mounts (hello).
+    last_frame: Option<Frame>,
+    /// Monotonic counter used to keep the most recently used sessions when
+    /// several project windows are open.
+    last_used: u64,
+}
+
+/// The three preview layouts offered in the preview toolbar and
+/// `Avalonia: Preview Layout…`. Stored globally in the plugin directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewLayout {
+    /// No preview tab at all; only the text editor is shown.
+    EditorOnly,
+    /// The preview tab opens in the editor group to the right.
+    Split,
+    /// The preview tab opens in the active editor group and takes focus.
+    PreviewOnly,
+}
+
+impl PreviewLayout {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::EditorOnly => "editor",
+            Self::Split => "split",
+            Self::PreviewOnly => "preview",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "editor" => Some(Self::EditorOnly),
+            "split" => Some(Self::Split),
+            "preview" => Some(Self::PreviewOnly),
+            _ => None,
+        }
+    }
+}
+
+fn layout_file_path() -> Option<String> {
+    host::fs::plugin_dir().ok().map(|dir| join(&dir, LAYOUT_FILE))
+}
+
+fn load_preview_layout() -> PreviewLayout {
+    let Some(path) = layout_file_path() else { return PreviewLayout::Split };
+    host::fs::read_file(&path)
+        .ok()
+        .and_then(|text| PreviewLayout::parse(&text))
+        .unwrap_or(PreviewLayout::Split)
+}
+
+fn save_preview_layout(layout: PreviewLayout) {
+    if let Some(path) = layout_file_path() {
+        let _ = host::fs::write_file(&path, layout.as_str());
+    }
+}
+
+#[derive(Default)]
+struct WindowState {
+    /// Absolute root of the project window.
+    project_root: String,
+    /// Last focused `.axaml` document in this window.
+    active_xaml: Option<String>,
+    /// Whether the plugin's preview web tab is currently open in this window.
+    preview_open: bool,
+    /// Set while the plugin closes and immediately reopens the tab to relocate it;
+    /// swallows the resulting `tab-closed` event.
+    ignore_next_close: bool,
+    last_used: u64,
 }
 
 struct Main {
-    session: Option<Session>,
+    /// One previewer session per project window, keyed by the window's project root.
+    /// Several OpenIDEA windows (each on a different project) can preview at once
+    /// without stealing each other's previewer.
+    sessions: HashMap<String, Session>,
     session_counter: u32,
+    touch_counter: u64,
     builds: HashMap<String, BuildInfo>,
-    /// Which view the current invocation came from; replies go back to it.
-    active_view: String,
-    /// Views that have sent a message at least once (i.e. are mounted).
-    seen_views: Vec<String>,
+    /// Per-window preview tab bookkeeping, keyed like `sessions`.
+    windows: HashMap<String, WindowState>,
+    /// Global editor/preview layout preference, restored on activation.
+    preview_layout: PreviewLayout,
     /// Cached CommunityToolkit.Mvvm generated members for editor assistance.
     mvvm: MvvmIndex,
+    /// Parsed Avalonia metadata index; loaded once on activation/first use.
+    metadata: Option<Vec<MetadataType>>,
+    /// True after `preview.enabled` was observed as off: the previewer processes
+    /// have been stopped and nothing runs until the setting is turned back on.
+    preview_disabled: bool,
 }
 
 impl Default for Main {
     fn default() -> Self {
         Self {
-            session: None,
+            sessions: HashMap::new(),
             session_counter: 0,
+            touch_counter: 0,
             builds: HashMap::new(),
-            active_view: VIEW.to_string(),
-            seen_views: Vec::new(),
+            windows: HashMap::new(),
+            preview_layout: PreviewLayout::Split,
             mvvm: MvvmIndex::default(),
+            metadata: None,
+            preview_disabled: false,
         }
     }
+}
+
+/// Plugin setting (Settings › Plugins › Avalonia UI) that turns the live preview
+/// and all previewer processes off while keeping every other feature available.
+const PREVIEW_ENABLED_SETTING: &str = "preview.enabled";
+/// Context key published for the IDE (`when` clauses and a future host-side
+/// custom-editor wrapper): `plugin.kingxf.avalonia.previewEnabled`.
+const PREVIEW_ENABLED_CONTEXT: &str = "previewEnabled";
+
+fn preview_enabled() -> bool {
+    host::setting_bool(PREVIEW_ENABLED_SETTING).unwrap_or(true)
+}
+
+/// Publishes whether the preview is on so the host can collapse the preview
+/// pane while the switch is off (once OpenIDEA supports it) and menu `when`
+/// clauses can test `plugin.kingxf.avalonia.previewEnabled`.
+fn publish_preview_context(enabled: bool) {
+    let _ = host::set_context(PREVIEW_ENABLED_CONTEXT, enabled);
+}
+
+fn preview_disabled_notice() -> &'static str {
+    "Live preview is disabled. Enable \"Enable live preview\" in Settings › Plugins › Avalonia UI to use the previewer again."
 }
 
 // ---------------------------------------------------------------------------
@@ -173,8 +322,35 @@ fn base_name(path: &str) -> &str {
     path.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(path)
 }
 
-fn post_file(view: &str, path: &str) {
-    post(view, json!({ "op": "file", "name": base_name(path), "path": path }));
+/// Compares two paths from different host APIs, ignoring separator style and case.
+fn same_path(a: &str, b: &str) -> bool {
+    norm(a).eq_ignore_ascii_case(&norm(b))
+}
+
+/// Identifies the project window a previewer session belongs to.
+fn project_key(project: &Project) -> String {
+    project.root().map(|root| norm(&root).to_ascii_lowercase()).unwrap_or_default()
+}
+
+/// True when `path` belongs to an open editor that is not the focused one.
+/// OpenIDEA keeps recently used tabs mounted: their preview pages keep polling
+/// the plugin after the user switches to another `.axaml` tab. Those background
+/// polls must not take the previewer away from the active page.
+/// The focused `.axaml` editor reported by the host, when it can tell.
+fn active_axaml_from_editors() -> Option<String> {
+    host::open_editors()
+        .ok()?
+        .into_iter()
+        .find(|editor| editor.active && is_axaml(&editor.path))
+        .map(|editor| editor.path)
+}
+
+fn post_file(path: &str) {
+    post_page(json!({ "op": "file", "name": base_name(path), "path": path }));
+}
+
+fn post_layout(layout: PreviewLayout) {
+    post_page(json!({ "op": "layout", "mode": layout.as_str() }));
 }
 
 fn tail(text: &str, max_chars: usize) -> String {
@@ -183,6 +359,292 @@ fn tail(text: &str, max_chars: usize) -> String {
         text.to_string()
     } else {
         text.chars().skip(count - max_chars).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// New Avalonia files and language-server bootstrap
+// ---------------------------------------------------------------------------
+
+const LSP_PACKAGE: &str = "XamlToCSharpGenerator.LanguageServer.Tool";
+
+/// The Project view passes `{ path, paths }` to context-menu commands. Other
+/// callers pass a plain path. Accept both.
+fn command_path(arg: Option<&str>) -> Option<String> {
+    let arg = arg?.trim();
+    if arg.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(arg) {
+        if let Some(path) = value.get("path").and_then(Value::as_str) {
+            return Some(path.to_string());
+        }
+        if let Some(paths) = value.get("paths").and_then(Value::as_array) {
+            if let Some(path) = paths.first().and_then(Value::as_str) {
+                return Some(path.to_string());
+            }
+        }
+        if let Some(path) = value.as_str() {
+            return Some(path.to_string());
+        }
+        if let Some(path) = value.as_array().and_then(|a| a.first()).and_then(Value::as_str) {
+            return Some(path.to_string());
+        }
+        return None;
+    }
+    Some(arg.to_string())
+}
+
+fn looks_like_file(path: &str) -> bool {
+    let name = base_name(path);
+    name.contains('.') && !name.starts_with('.')
+}
+
+/// Resolves a selected path (absolute or project-relative) to the directory a
+/// new view file should be created in.
+fn resolve_target_dir(project: &Project, path: &str) -> Option<String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let normalized = norm(path);
+    let candidate = if (normalized.len() >= 2 && normalized.as_bytes()[1] == b':')
+        || normalized.starts_with('/')
+        || normalized.starts_with("//")
+    {
+        normalized
+    } else {
+        let root = project.root().ok()?;
+        join(&root, &normalized)
+    };
+    let candidate = trim_dir(&candidate).to_string();
+    if candidate.is_empty() {
+        return None;
+    }
+    match project.stat(&candidate) {
+        Ok(stat) if stat.kind == FileKind::Directory => Some(candidate),
+        Ok(stat) if stat.kind == FileKind::File => Some(parent_dir(&candidate).to_string()),
+        _ if looks_like_file(&candidate) => Some(parent_dir(&candidate).to_string()),
+        _ => Some(candidate),
+    }
+}
+
+fn target_dir_from(ctx: &Invocation, arg: Option<&str>, project: &Project) -> Result<String, Error> {
+    // Right-clicking in the Project view puts the clicked file/folder into the
+    // invocation; prefer it so a file open in another folder cannot redirect
+    // the new view to the wrong directory.
+    for path in ctx.selected_paths() {
+        if let Some(dir) = resolve_target_dir(project, &path) {
+            return Ok(dir);
+        }
+    }
+    if let Some(path) = command_path(arg) {
+        if let Some(dir) = resolve_target_dir(project, &path) {
+            return Ok(dir);
+        }
+    }
+    if let Some(editor) = ctx.editor() {
+        let path = editor.path();
+        if !path.is_empty() {
+            return Ok(norm(parent_dir(&path)));
+        }
+    }
+    Ok(norm(&project.root()?))
+}
+
+fn relative_dir(from: &str, to: &str) -> String {
+    let from = norm(from);
+    let to = norm(to);
+    let from = trim_dir(&from);
+    let to = trim_dir(&to);
+    if from.is_empty() {
+        return to.trim_start_matches('/').to_string();
+    }
+    if to.len() <= from.len() || to.as_bytes()[from.len()] != b'/' {
+        return String::new();
+    }
+    match (to.get(..from.len()), to.get(from.len() + 1..)) {
+        (Some(head), Some(rest)) if head.eq_ignore_ascii_case(from) => rest.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn extract_root_namespace(csproj: &str) -> Option<String> {
+    let start = csproj.find("<RootNamespace>")? + "<RootNamespace>".len();
+    let rest = &csproj[start..];
+    let end = rest.find("</RootNamespace>")?;
+    let value = rest[..end].trim();
+    if value.is_empty() { None } else { Some(value.to_string()) }
+}
+
+/// Expands the MSBuild property references commonly used in `RootNamespace`.
+fn expand_root_namespace(value: &str, project_name: &str) -> String {
+    value
+        .replace("$(MSBuildProjectName)", project_name)
+        .replace("$(AssemblyName)", project_name)
+}
+
+fn sanitize_namespace_segment(segment: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in segment.chars().enumerate() {
+        if c.is_alphanumeric() || c == '_' {
+            if i == 0 && c.is_numeric() {
+                out.push('_');
+            }
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "Segment".to_string()
+    } else {
+        out
+    }
+}
+
+/// Namespace of a folder: `<RootNamespace>` of the nearest .csproj plus the
+/// folder path below it, with separators replaced by dots.
+fn namespace_for_dir(project: &Project, dir: &str) -> Result<String, Error> {
+    let probe = join(dir, "__namespace_probe__.cs");
+    let csproj = find_csproj(project, &probe)?;
+    let csproj_dir = parent_dir(&csproj);
+    let text = project.read_file(&csproj)?;
+    let project_name = base_name(&csproj)
+        .rsplit_once('.')
+        .map(|(stem, _)| stem.to_string())
+        .unwrap_or_else(|| base_name(&csproj).to_string());
+    let root = extract_root_namespace(&text)
+        .map(|value| expand_root_namespace(&value, &project_name))
+        .filter(|value| !value.contains("$("))
+        .unwrap_or_else(|| project_name.clone());
+    let mut parts: Vec<String> = root
+        .split('.')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if parts.is_empty() {
+        parts.push(sanitize_namespace_segment(&project_name));
+    }
+    for segment in relative_dir(csproj_dir, dir).split(['/', '\\']) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            continue;
+        }
+        parts.push(sanitize_namespace_segment(segment));
+    }
+    Ok(parts.join("."))
+}
+
+fn validate_class_name(name: &str) -> Result<(), Error> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err(Error::Failed("The name cannot be empty.".into()));
+    };
+    if !(first.is_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_alphanumeric() || c == '_')
+    {
+        return Err(Error::Failed(
+            "Use a C# identifier: letters, digits and '_', starting with a letter or '_'.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn paired_file_contents(kind: &str, name: &str, namespace: &str) -> (String, String) {
+    let (root, size, base) = if kind == "Window" {
+        ("Window", " Width=\"800\" Height=\"450\"", "Window")
+    } else {
+        ("UserControl", "", "UserControl")
+    };
+    let axaml = format!(
+        "<{root} xmlns=\"https://github.com/avaloniaui\"\n\
+         \x20        xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\"\n\
+         \x20        x:Class=\"{namespace}.{name}\"{size}>\n\
+         \x20   <Grid>\n\
+         \x20   </Grid>\n\
+         </{root}>\n"
+    );
+    let code_behind = format!(
+        "using Avalonia.Controls;\n\n\
+         namespace {namespace}\n\
+         {{\n\
+         \x20   public partial class {name} : {base}\n\
+         \x20   {{\n\
+         \x20       public {name}()\n\
+         \x20       {{\n\
+         \x20           InitializeComponent();\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n"
+    );
+    (axaml, code_behind)
+}
+
+/// Major version of the .NET SDK selected for `project` (it honours a
+/// `global.json` because the command runs in the project directory).
+fn dotnet_sdk_major(project: &Project) -> Option<u32> {
+    let out = host::run_command(&Command::new("dotnet").args(["--version"]), Some(project), None).ok()?;
+    if out.status != Some(0) {
+        return None;
+    }
+    out.stdout.trim().split('.').next()?.parse().ok()
+}
+
+/// Installs the XAML language server once. Everything is best-effort: no
+// permission or .NET SDK means no failure of the plugin itself.
+fn ensure_axsg_lsp() {
+    let list = match host::run_command(&Command::new("dotnet").args(["tool", "list", "--global"]), None, None) {
+        Ok(output) => output,
+        Err(e) => {
+            host::log(LogLevel::Debug, &format!("Cannot check global .NET tools: {e}"));
+            return;
+        }
+    };
+    if list.status != Some(0) {
+        host::log(LogLevel::Debug, &format!("dotnet tool list failed: {}", tail(&list.stderr, 1000)));
+        return;
+    }
+    if list.stdout.to_ascii_lowercase().contains("xamltocsharpgenerator.languageserver.tool") {
+        return;
+    }
+    let output = match host::run_command(
+        &Command::new("dotnet").args([
+            "tool",
+            "install",
+            "--global",
+            LSP_PACKAGE,
+            "--prerelease",
+        ]),
+        None,
+        None,
+    ) {
+        Ok(output) => output,
+        Err(e) => {
+            host::notify(
+                NotificationLevel::Warning,
+                "Avalonia language server",
+                &format!("Could not install axsg-lsp automatically: {e}"),
+            );
+            return;
+        }
+    };
+    let combined = format!("{}{}", output.stdout, output.stderr);
+    if output.status == Some(0) || combined.to_ascii_lowercase().contains("already installed") {
+        host::notify(
+            NotificationLevel::Info,
+            "Avalonia language server installed",
+            "axsg-lsp is ready. Restart OpenIDEA so the IDE can discover it for XAML completion and navigation.",
+        );
+    } else {
+        host::notify(
+            NotificationLevel::Warning,
+            "Avalonia language server",
+            &format!(
+                "Automatic installation of axsg-lsp failed:\n{}\nInstall it manually with: dotnet tool install --global XamlToCSharpGenerator.LanguageServer.Tool --prerelease",
+                tail(&combined, 700)
+            ),
+        );
     }
 }
 
@@ -300,6 +762,45 @@ fn member_name(line: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+fn token_column(raw: &str, token: &str) -> u32 {
+    raw.find(token)
+        .map(|i| raw[..i].chars().map(|c| c.len_utf16() as u32).sum())
+        .unwrap_or(0)
+}
+
+fn member_with_position(name: String, detail: String, is_command: bool, line: u32, column: u32) -> MvvmMember {
+    MvvmMember { name, detail, is_command, line, column }
+}
+
+fn type_declaration(raw: &str) -> Option<(String, u32)> {
+    let line = raw.trim();
+    if line.starts_with("//") || line.starts_with('*') || line.starts_with('[') || line.starts_with("using ") {
+        return None;
+    }
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let keyword = tokens[i];
+        if matches!(keyword, "class" | "record" | "struct" | "interface") {
+            let mut next = i + 1;
+            if matches!(tokens.get(next).copied(), Some("class" | "struct")) {
+                next += 1;
+            }
+            let Some(token) = tokens.get(next) else { break };
+            let name = token
+                .split(['<', ':', '(', '{'])
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| !(c.is_alphanumeric() || c == '_'));
+            if !name.is_empty() {
+                return Some((name.to_string(), token_column(raw, name)));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Scan one C# document for MVVM Toolkit generator inputs and generated names.
 fn scan_mvvm(text: &str) -> MvvmSymbols {
     let mut symbols = MvvmSymbols::default();
@@ -323,6 +824,18 @@ fn scan_mvvm(text: &str) -> MvvmSymbols {
         }
         if line.is_empty() || line.starts_with("//") || line.starts_with("/*") || line.starts_with('*') {
             continue;
+        }
+
+        if let Some((name, column)) = type_declaration(raw) {
+            if !symbols.types.iter().any(|t| t.name == name) {
+                symbols.types.push(member_with_position(
+                    name.clone(),
+                    format!("Type `{name}` declared in this file"),
+                    false,
+                    line_no,
+                    column,
+                ));
+            }
         }
 
         if line.contains("partial class") || line.contains("partial record") || line.contains("partial struct") {
@@ -363,21 +876,28 @@ fn scan_mvvm(text: &str) -> MvvmSymbols {
                     let field = tokens.last().unwrap().trim_end_matches('?').trim_start_matches("this.");
                     let ty = tokens[tokens.len() - 2].trim_end_matches('?');
                     let property = generated_property_name(field);
-                    symbols.properties.push(MvvmMember {
-                        name: property.clone(),
-                        detail: format!("Generated from {field} ({ty}) by [ObservableProperty]"),
-                        is_command: false,
-                    });
-                    symbols.hooks.push(MvvmMember {
-                        name: format!("On{property}Changing"),
-                        detail: format!("Generated partial hook for {property}"),
-                        is_command: false,
-                    });
-                    symbols.hooks.push(MvvmMember {
-                        name: format!("On{property}Changed"),
-                        detail: format!("Generated partial hook for {property}"),
-                        is_command: false,
-                    });
+                    let column = token_column(raw, field);
+                    symbols.properties.push(member_with_position(
+                        property.clone(),
+                        format!("Generated from {field} ({ty}) by [ObservableProperty]"),
+                        false,
+                        line_no,
+                        column,
+                    ));
+                    symbols.hooks.push(member_with_position(
+                        format!("On{property}Changing"),
+                        format!("Generated partial hook for {property}"),
+                        false,
+                        line_no,
+                        column,
+                    ));
+                    symbols.hooks.push(member_with_position(
+                        format!("On{property}Changed"),
+                        format!("Generated partial hook for {property}"),
+                        false,
+                        line_no,
+                        column,
+                    ));
                     if field.chars().next().is_some_and(|c| c.is_uppercase()) {
                         symbols.field_naming.push((line_no, field.to_string()));
                     }
@@ -391,12 +911,15 @@ fn scan_mvvm(text: &str) -> MvvmSymbols {
             let before = line.split('(').next().unwrap_or(line);
             if let Some(method) = member_name(before) {
                 let is_async = lower.starts_with("async ") || lower.contains(" async ");
+                let column = token_column(raw, &method);
                 for name in generated_command_names(&method, is_async, pending_cancel) {
-                    symbols.commands.push(MvvmMember {
+                    symbols.commands.push(member_with_position(
                         name,
-                        detail: format!("Generated by [RelayCommand] from {method}"),
-                        is_command: true,
-                    });
+                        format!("Generated by [RelayCommand] from {method}"),
+                        true,
+                        line_no,
+                        column,
+                    ));
                 }
                 symbols.methods.push(method);
             }
@@ -417,6 +940,35 @@ fn scan_mvvm(text: &str) -> MvvmSymbols {
         if line.contains('(') && !line.starts_with('[') {
             if let Some(name) = member_name(line) {
                 symbols.methods.push(name);
+            }
+        }
+
+        // Handwritten members, so definition/completion can resolve bindings that
+        // do not come from the MVVM generators (`{Binding Controls}`, `{Binding #x}`).
+        if visible
+            && !line.contains(" class ")
+            && !line.contains(" struct ")
+            && !line.contains(" record ")
+            && !line.contains(" interface ")
+            && !line.contains(" enum ")
+            && !line.contains(" delegate ")
+        {
+            let head = line.split('{').next().unwrap_or(line);
+            let head = head.split("=>").next().unwrap_or(head);
+            let is_method = head.contains('(');
+            let name = member_name(if is_method { head } else { line });
+            if let Some(name) = name.filter(|n| !n.is_empty() && n.chars().any(|c| c.is_alphanumeric() || c == '_')) {
+                symbols.declarations.push(member_with_position(
+                    name.clone(),
+                    if is_method {
+                        format!("Method `{name}` declared in this file")
+                    } else {
+                        format!("Member `{name}` declared in this file")
+                    },
+                    false,
+                    line_no,
+                    token_column(raw, &name),
+                ));
             }
         }
     }
@@ -447,6 +999,24 @@ fn push_completion(
     items.push(item);
 }
 
+/// OpenIDEA's Editor › Code Completion defaults to matching the first letter's
+/// case. Supply a `filterText` whose prefix has the exact case the user typed,
+/// so plugin-provided AXAML members complete case-insensitively.
+fn case_matching_filter(label: &str, typed: &str) -> Option<String> {
+    if typed.is_empty() || label.starts_with(typed) {
+        return None;
+    }
+    let mut label_chars = label.chars();
+    for typed_char in typed.chars() {
+        let Some(label_char) = label_chars.next() else { return None };
+        if label_char.to_lowercase().ne(typed_char.to_lowercase()) {
+            return None;
+        }
+    }
+    let rest: String = label.chars().skip(typed.chars().count()).collect();
+    Some(format!("{typed}{rest}"))
+}
+
 fn xaml_data_type(text: &str) -> Option<String> {
     for line in text.lines() {
         let Some(i) = line.find("x:DataType=") else { continue };
@@ -465,24 +1035,208 @@ fn xaml_data_type(text: &str) -> Option<String> {
     None
 }
 
+fn simple_type_name(value: &str) -> String {
+    let after_prefix = value.rsplit(':').next().unwrap_or(value);
+    after_prefix.rsplit('.').next().unwrap_or(after_prefix).to_string()
+}
+
 fn axaml_stem(path: &str) -> String {
     let name = base_name(path);
     name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name).to_string()
 }
 
-/// Post a message to one specific web view. The tool window and the custom
-/// editor are different views, and the frontend delivers by `pluginId/view`,
-/// so a reply sent to the wrong id never reaches the frame that asked.
-fn post(view: &str, payload: Value) {
-    let _ = host::post_view_message(view, &payload.to_string());
+fn utf16_len(text: &str) -> u32 {
+    text.chars().map(|c| c.len_utf16() as u32).sum()
 }
 
-fn set_status(view: &str, text: &str) {
-    post(view, json!({ "op": "status", "text": text }));
+fn is_xaml_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '-'
 }
 
-fn post_error(view: &str, text: &str) {
-    post(view, json!({ "op": "error", "message": text }));
+/// Identifier under the caret (or immediately before it), excluding `.` and `:`
+/// so a qualified `vm:MainWindowViewModel` yields `MainWindowViewModel`.
+fn xaml_word_at(text: &str, offset: usize) -> Option<(usize, usize, String)> {
+    let mut pos = offset.min(text.len());
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    let current = text[pos..].chars().next();
+    if !current.is_some_and(is_xaml_word_char) {
+        if pos == 0 {
+            return None;
+        }
+        let previous = text[..pos].chars().next_back()?;
+        if !is_xaml_word_char(previous) {
+            return None;
+        }
+        pos -= previous.len_utf8();
+    }
+    let mut start = pos;
+    while let Some((i, c)) = text[..start].char_indices().next_back() {
+        if is_xaml_word_char(c) {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    let mut end = pos;
+    for (i, c) in text[pos..].char_indices() {
+        if is_xaml_word_char(c) {
+            end = pos + i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start < end).then(|| (start, end, text[start..end].to_string()))
+}
+
+/// Attribute whose quoted value contains the caret: `(name, value)`.
+fn attribute_value_at(line: &str, rel: usize) -> Option<(String, String)> {
+    let before = line.get(..rel)?;
+    let open_rel = before.rfind('"').or_else(|| before.rfind('\''))?;
+    let quote = line[open_rel..].chars().next()?;
+    let value_start = open_rel + quote.len_utf8();
+    let rest = line.get(value_start..)?;
+    let value_end = value_start + rest.find(quote)?;
+    if rel < value_start || rel > value_end {
+        return None;
+    }
+    let eq_part = line.get(..open_rel)?.trim_end();
+    let attr_end = eq_part.strip_suffix('=')?.trim_end();
+    let attr_start = attr_end.rfind(|c: char| c.is_whitespace() || c == '<').map_or(0, |i| i + 1);
+    let attr = attr_end[attr_start..].trim();
+    (!attr.is_empty()).then(|| (attr.to_string(), line[value_start..value_end].to_string()))
+}
+
+fn is_cs_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn find_identifier(line: &str, name: &str) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    for (i, _) in line.match_indices(name) {
+        let before = line[..i].chars().next_back();
+        let after = line[i + name.len()..].chars().next();
+        if !before.is_some_and(is_cs_ident_char) && !after.is_some_and(is_cs_ident_char) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn location_from_pos(path: &str, raw_line: &str, line_no: u32, byte_index: usize, len: usize) -> Location {
+    let column: u32 = raw_line[..byte_index].chars().map(|c| c.len_utf16() as u32).sum();
+    let width: u32 = raw_line[byte_index..byte_index + len].chars().map(|c| c.len_utf16() as u32).sum();
+    Location {
+        path: path.to_string(),
+        range: Range::new(Position::new(line_no, column), Position::new(line_no, column + width)),
+    }
+}
+
+/// Finds a C# method (or, when `method_only` is false, a property/field) named `name`.
+fn find_csharp_member(text: &str, path: &str, name: &str, method_only: bool) -> Option<Location> {
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with("//")
+            || line.starts_with("/*")
+            || line.starts_with('*')
+            || line.starts_with('[')
+            || line.starts_with("using ")
+            || line.contains(" class ")
+            || line.contains(" struct ")
+            || line.contains(" record ")
+            || line.contains(" interface ")
+        {
+            continue;
+        }
+        let Some(pos) = find_identifier(raw, name) else { continue };
+        let after = raw[pos + name.len()..].trim_start();
+        if after.starts_with('(') {
+            let before = raw[..pos].trim_end();
+            if before.ends_with('.') || before.ends_with("new") || before.ends_with('=') {
+                continue;
+            }
+            return Some(location_from_pos(path, raw, idx as u32, pos, name.len()));
+        }
+        if !method_only
+            && (after.starts_with('{') || after.starts_with("=>") || after.starts_with(';'))
+            && line.contains(' ')
+        {
+            return Some(location_from_pos(path, raw, idx as u32, pos, name.len()));
+        }
+    }
+    None
+}
+
+fn find_csharp_type(text: &str, path: &str, name: &str) -> Option<Location> {
+    for (idx, raw) in text.lines().enumerate() {
+        if let Some((declared, column)) = type_declaration(raw) {
+            if declared == name {
+                return Some(Location {
+                    path: path.to_string(),
+                    range: Range::new(
+                        Position::new(idx as u32, column),
+                        Position::new(idx as u32, column + utf16_len(&declared)),
+                    ),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn read_project_text(project: &Project, path: &str) -> Option<String> {
+    project.read_file(path).ok()
+}
+
+fn find_element_or_key(text: &str, path: &str, name: &str, include_key: bool) -> Option<Location> {
+    let attrs: &[&str] = if include_key { &["x:Key", "Key", "x:Name", "Name"] } else { &["x:Name", "Name"] };
+    for (idx, raw) in text.lines().enumerate() {
+        for attr in attrs {
+            for quote in ['"', '\''] {
+                let pattern = format!("{attr}={quote}{name}{quote}");
+                if let Some(i) = raw.find(&pattern) {
+                    let value_at = i + attr.len() + 2;
+                    return Some(location_from_pos(path, raw, idx as u32, value_at, name.len()));
+                }
+            }
+        }
+    }
+    None
+}
+
+
+/// Posts a message to the preview web tab of the window the current plugin call
+/// belongs to (`post_tab_message` targets that window's tab with our key).
+fn post_page(payload: Value) {
+    let _ = host::post_tab_message(PREVIEW_TAB_ID, PREVIEW_TAB_KEY, &payload.to_string());
+}
+
+fn set_status(text: &str) {
+    post_page(json!({ "op": "status", "text": text }));
+}
+
+fn post_error(text: &str) {
+    post_page(json!({ "op": "error", "message": text }));
+}
+
+/// Explains why the bridge process ended, including its stderr tail and a
+/// hint when the .NET 10 runtime is missing.
+fn previewer_exited_message(code: i64, stderr: &str) -> String {
+    let mut message = format!("The Avalonia previewer exited (code {code}).");
+    let details = stderr.trim();
+    if !details.is_empty() {
+        message.push('\n');
+        message.push_str(&tail(details, 1200));
+    }
+    let lower = details.to_ascii_lowercase();
+    if lower.contains("microsoft.netcore.app") || lower.contains("you must install or update .net") {
+        message.push_str("\nAvalonia Preview requires the .NET 10 runtime or newer; install the .NET 10 SDK and restart OpenIDEA.");
+    }
+    message
 }
 
 /// The plugin's private directory is created by the host, but `write_bytes`
@@ -588,19 +1342,123 @@ fn send_update(session: &mut Session, text: &str, rel: &str) -> Result<(), Error
     session.child.write(&message.to_string())
 }
 
+/// Adds `[editor.completion] matchCase = false` to a project settings file,
+/// preserving comments and every other key. Returns `None` when unchanged.
+fn with_case_insensitive_completion(existing: &str) -> Option<String> {
+    let mut doc: toml_edit::DocumentMut = if existing.trim().is_empty() {
+        toml_edit::DocumentMut::new()
+    } else {
+        existing.parse().ok()?
+    };
+    let current = doc
+        .get("editor")
+        .and_then(|item| item.get("completion"))
+        .and_then(|item| item.get("matchCase"))
+        .and_then(|item| item.as_bool());
+    if current == Some(false) {
+        return None;
+    }
+    let editor_item = doc.entry("editor").or_insert_with(|| {
+        let mut table = toml_edit::Table::new();
+        table.set_implicit(true);
+        toml_edit::Item::Table(table)
+    });
+    let editor = editor_item.as_table_mut()?;
+    let completion_item = editor.entry("completion").or_insert_with(|| {
+        let mut table = toml_edit::Table::new();
+        table.set_implicit(true);
+        toml_edit::Item::Table(table)
+    });
+    let completion = completion_item.as_table_mut()?;
+    completion["matchCase"] = toml_edit::value(false);
+    Some(doc.to_string())
+}
+
+/// Applies the case-insensitive completion preference to an Avalonia project's
+/// `.openidea/settings.toml`. Returns the changed settings path.
+fn apply_case_insensitive_completion(project: &Project) -> Option<String> {
+    let root = project.root().ok()?;
+    let csprojs = project.find_files("**/*.csproj", 30).ok()?;
+    let is_avalonia = csprojs.iter().any(|path| {
+        project
+            .read_file(path)
+            .map(|text| text.contains("Avalonia"))
+            .unwrap_or(false)
+    });
+    if !is_avalonia {
+        return None;
+    }
+    let settings_path = join(&root, ".openidea/settings.toml");
+    let existing = project.read_file(&settings_path).unwrap_or_default();
+    let updated = with_case_insensitive_completion(&existing)?;
+    project.write_file(&settings_path, &updated).ok()?;
+    Some(settings_path)
+}
+
+fn apply_case_insensitive_completion_to_open_projects() {
+    let mut changed = Vec::new();
+    if let Ok(projects) = host::projects() {
+        for project in projects {
+            if let Some(path) = apply_case_insensitive_completion(&project) {
+                changed.push(path);
+            }
+        }
+    }
+    if !changed.is_empty() {
+        let chinese = host::locale().to_ascii_lowercase().starts_with("zh");
+        let body = if chinese {
+            format!(
+                "已为 Avalonia 项目开启不区分大小写的代码补全（.openidea/settings.toml 中 editor.completion.matchCase = false）：\n{}",
+                changed.join("\n")
+            )
+        } else {
+            format!(
+                "Enabled case-insensitive code completion for the Avalonia project (.openidea/settings.toml: editor.completion.matchCase = false):\n{}",
+                changed.join("\n")
+            )
+        };
+        host::notify(NotificationLevel::Info, "Avalonia", &body);
+    }
+}
+
 impl Main {
-    fn stop_session(&mut self) {
-        self.session = None;
+    fn stop_session(&mut self, key: &str) {
+        self.sessions.remove(key);
+    }
+
+    fn stop_all_sessions(&mut self) {
+        self.sessions.clear();
+    }
+
+    fn touch_window(&mut self, key: &str, project: &Project) -> &mut WindowState {
+        self.touch_counter += 1;
+        let stamp = self.touch_counter;
+        let root = project.root().unwrap_or_default();
+        let state = self.windows.entry(key.to_string()).or_default();
+        state.project_root = root;
+        state.last_used = stamp;
+        state
+    }
+
+    /// Stops every previewer process and build cache while the preview setting is off.
+    fn enter_preview_disabled(&mut self) {
+        if !self.sessions.is_empty() {
+            self.sessions.clear();
+        }
+        if !self.preview_disabled {
+            self.preview_disabled = true;
+            self.builds.clear();
+        }
     }
 
     fn start_session(
         &mut self,
         ctx: &Invocation,
+        key: &str,
         xaml_path: &str,
         csproj: &str,
         version: u64,
         text: &str,
-        view: &str,
     ) -> Result<(), Error> {
         let project = ctx.project().ok_or_else(|| Error::Failed("Open a folder to preview Avalonia XAML.".into()))?;
         let info = match self.builds.get(csproj) {
@@ -615,6 +1473,7 @@ impl Main {
         ensure_bridge(&dir)?;
 
         self.session_counter += 1;
+        self.touch_counter += 1;
         let session_dir = join(&host::fs::plugin_dir()?, &format!("session-{}", self.session_counter));
         let project_dir = parent_dir(csproj).to_string();
         let rel = rel_in_project(&project_dir, xaml_path);
@@ -641,99 +1500,264 @@ impl Main {
             session_dir,
             child,
             buf: String::new(),
+            stderr_tail: String::new(),
             version: None,
             last_frame: None,
-            sent_seq: HashMap::new(),
+            last_used: self.touch_counter,
         };
         send_update(&mut session, text, &rel)?;
         session.version = Some(version);
-        self.session = Some(session);
-        post_file(view, xaml_path);
-        set_status(view, "Starting the Avalonia previewer…");
+        // Drop previewers of project windows that have been closed, then keep at
+        // most four recently used project sessions alive.
+        if let Ok(projects) = host::projects() {
+            let open: HashSet<String> = projects
+                .iter()
+                .filter_map(|project| project.root().ok())
+                .map(|root| norm(&root).to_ascii_lowercase())
+                .collect();
+            self.sessions.retain(|session_key, _| open.contains(session_key));
+        }
+        while self.sessions.len() >= 4 {
+            let Some(oldest) = self.sessions.iter().min_by_key(|(_, s)| s.last_used).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            self.sessions.remove(&oldest);
+        }
+        self.sessions.insert(key.to_string(), session);
+        post_file(xaml_path);
+        post_page(json!({ "op": "clear" }));
+        post_layout(self.preview_layout);
+        set_status("Starting the Avalonia previewer…");
         Ok(())
     }
 
-    /// Deliver the newest frame to the views that are actually mounted. Each
-    /// view keeps its own sequence, so opening the tool window beside a custom
-    /// editor (or vice versa) does not leave one of them on an old picture.
-    /// `force_view` is used on `hello`, when a page has just (re)loaded and may
-    /// have lost its frame even though the sequence was already recorded.
-    fn deliver_frames(&mut self, force_view: Option<&str>) {
-        let Some(session) = self.session.as_mut() else { return };
-        let Some((seq, data)) = session.last_frame.clone() else { return };
-        let views = self.seen_views.clone();
-        for view in views {
-            if Some(view.as_str()) != force_view && session.sent_seq.get(&view).copied() == Some(seq) {
-                continue;
+    fn place_preview_tab(&mut self, key: &str, path: &str, placement: TabPlacement, focus: bool) {
+        let mut tab = WebTab::new(PREVIEW_TAB_ID, PREVIEW_TAB_KEY, PREVIEW_TAB_TITLE);
+        tab.icon = Some("icons/avalonia.svg".into());
+        tab.params = Some(json!({ "path": path }).to_string());
+        tab.focus = focus;
+        tab.placement = placement;
+        match host::open_web_tab(&tab) {
+            Ok(()) => {
+                if let Some(state) = self.windows.get_mut(key) {
+                    state.preview_open = true;
+                }
+                post_page(json!({ "op": "wake" }));
             }
-            post(&view, json!({ "op": "frame", "seq": seq, "data": data }));
-            session.sent_seq.insert(view, seq);
+            Err(e) => host::log(LogLevel::Debug, &format!("cannot open the preview tab: {e}")),
         }
     }
 
-    /// Reads pending bridge output, forwards frames/errors to the web view and sends
-    /// changed XAML. Never blocks for long: the bridge prints a line per event.
-    fn poll(&mut self, ctx: &Invocation) {
-        let view = self.active_view.clone();
-        let Some(editor) = ctx.editor() else {
-            set_status(&view, "Open an .axaml file, then run Avalonia: Preview Current XAML.");
-            return;
-        };
-        let path = editor.path();
-        if !is_axaml(&path) {
-            set_status(&view, "The active file is not an .axaml file.");
+    /// Closes the preview tab of one window. `swallow_close_event` is used when the
+    /// tab is immediately reopened in another editor group.
+    fn close_preview_tab(&mut self, key: &str, swallow_close_event: bool) {
+        if let Some(state) = self.windows.get_mut(key) {
+            if state.preview_open && swallow_close_event {
+                state.ignore_next_close = true;
+            }
+            state.preview_open = false;
+        }
+        let _ = host::close_web_tab(PREVIEW_TAB_ID, PREVIEW_TAB_KEY);
+    }
+
+    fn open_or_follow_preview_tab(&mut self, key: &str, path: &str, focus: bool) {
+        let state = self.windows.get(key);
+        let is_open = state.is_some_and(|s| s.preview_open);
+        match self.preview_layout {
+            PreviewLayout::EditorOnly => {}
+            PreviewLayout::Split => {
+                if is_open && !focus {
+                    // The tab stays in the right group; only its document changed.
+                    let patch = WebTabPatch {
+                        params: Some(json!({ "path": path }).to_string()),
+                        ..WebTabPatch::default()
+                    };
+                    let _ = host::update_web_tab(PREVIEW_TAB_ID, PREVIEW_TAB_KEY, &patch);
+                    post_page(json!({ "op": "wake" }));
+                } else {
+                    self.place_preview_tab(key, path, TabPlacement::BesideRight, focus);
+                }
+            }
+            PreviewLayout::PreviewOnly => {
+                self.place_preview_tab(key, path, TabPlacement::Active, true);
+            }
+        }
+    }
+
+    /// Applies and persists a layout choice for the invoking window. Changing between
+    /// Editor+Preview and Preview Only moves the preview tab between the right group
+    /// and the active editor group.
+    fn apply_preview_layout(&mut self, ctx: &Invocation, layout: PreviewLayout) {
+        let previous = self.preview_layout;
+        self.preview_layout = layout;
+        save_preview_layout(layout);
+        let Some(project) = ctx.project() else { return };
+        let key = project_key(&project);
+        let mut active = self
+            .windows
+            .get(&key)
+            .and_then(|state| state.active_xaml.clone())
+            .or_else(|| ctx.editor().filter(|editor| is_axaml(&editor.path())).map(|editor| editor.path()))
+            .or_else(active_axaml_from_editors);
+        if let Some(editor) = ctx.editor() {
+            if is_axaml(&editor.path()) {
+                active = Some(editor.path());
+            }
+        }
+        {
+            let state = self.touch_window(&key, &project);
+            if let Some(path) = &active {
+                state.active_xaml = Some(path.clone());
+            }
+        }
+        if layout == PreviewLayout::EditorOnly {
+            self.close_preview_tab(&key, false);
+            self.stop_session(&key);
             return;
         }
-        let doc = match editor.document() {
+        if !preview_enabled() {
+            publish_preview_context(false);
+            self.enter_preview_disabled();
+            self.close_preview_tab(&key, false);
+            self.stop_all_sessions();
+            return;
+        }
+        let Some(path) = active else {
+            return;
+        };
+        if previous == layout {
+            self.open_or_follow_preview_tab(&key, &path, layout == PreviewLayout::PreviewOnly);
+            return;
+        }
+        let is_open = self.windows.get(&key).is_some_and(|state| state.preview_open);
+        match (previous, layout) {
+            (PreviewLayout::PreviewOnly, PreviewLayout::Split) => {
+                // `BesideRight` relocates the existing preview tab into the right group.
+                self.place_preview_tab(&key, &path, TabPlacement::BesideRight, false);
+            }
+            (PreviewLayout::Split, PreviewLayout::PreviewOnly) if is_open => {
+                // Close the right-group tab so the active group falls back to the editor,
+                // then reopen the preview in that group (full width) once the close has been
+                // processed by the IDE.
+                self.close_preview_tab(&key, true);
+                let _ = host::schedule(PREVIEW_RELAYOUT_TIMER, 250);
+            }
+            _ => {
+                self.open_or_follow_preview_tab(&key, &path, layout == PreviewLayout::PreviewOnly);
+            }
+        }
+    }
+
+    fn on_active_editor(&mut self, project: &Project, path: &str) {
+        if !is_axaml(path) {
+            return;
+        }
+        let key = project_key(project);
+        {
+            let state = self.touch_window(&key, project);
+            state.active_xaml = Some(path.to_string());
+        }
+        if !preview_enabled() {
+            publish_preview_context(false);
+            self.enter_preview_disabled();
+            self.close_preview_tab(&key, false);
+            return;
+        }
+        publish_preview_context(true);
+        if self.preview_disabled {
+            self.preview_disabled = false;
+            self.builds.clear();
+        }
+        match self.preview_layout {
+            PreviewLayout::EditorOnly => {
+                if self.windows.get(&key).is_some_and(|state| state.preview_open) {
+                    self.close_preview_tab(&key, false);
+                    self.stop_session(&key);
+                }
+            }
+            PreviewLayout::Split => self.open_or_follow_preview_tab(&key, path, false),
+            PreviewLayout::PreviewOnly => self.open_or_follow_preview_tab(&key, path, true),
+        }
+    }
+
+    /// Reads any open project document (including unsaved edits) for `path`.
+    fn read_document(project: &Project, path: &str) -> Result<(u64, String), Error> {
+        let root = project.root()?;
+        let rel = rel_in_project(&root, path);
+        let rel = rel.trim_start_matches('/');
+        let doc = project.document(rel)?;
+        Ok((doc.version, doc.text))
+    }
+
+    /// Polls the bridge for the preview tab's current document: drains bridge
+    /// events, pushes changed XAML, forwards errors and the newest frame.
+    fn poll_preview(&mut self, ctx: &Invocation, key: &str, project: &Project, path: &str) {
+        let (version, text) = match Self::read_document(project, path) {
             Ok(doc) => doc,
             Err(e) => {
-                set_status(&view, &format!("Cannot read the active document: {e}"));
+                post_error(&format!("Cannot read the active document: {e}"));
                 return;
             }
         };
-        let Some(project) = ctx.project() else {
-            set_status(&view, "Open a folder to preview Avalonia XAML.");
-            return;
-        };
 
-        // Restart when the active file belongs to a different project.
-        if let Some(session) = &self.session {
-            if session.xaml_path != path {
-                match find_csproj(&project, &path) {
-                    Ok(csproj) if parent_dir(&csproj) == session.project_dir => {}
-                    _ => self.stop_session(),
+        let mut page_switch = false;
+        let mut drop_session = false;
+        if let Some(session) = self.sessions.get(key) {
+            if !same_path(&session.xaml_path, path) {
+                match find_csproj(project, path) {
+                    Ok(csproj) if same_path(parent_dir(&csproj), &session.project_dir) => page_switch = true,
+                    _ => drop_session = true,
                 }
             }
         }
-
-        if self.session.is_none() {
-            let csproj = match find_csproj(&project, &path) {
-                Ok(c) => c,
+        if drop_session {
+            self.sessions.remove(key);
+        }
+        if page_switch {
+            if let Some(session) = self.sessions.get_mut(key) {
+                session.xaml_path = path.to_string();
+                session.version = None;
+                session.last_frame = None;
+            }
+            post_file(path);
+            post_page(json!({ "op": "clear" }));
+            post_layout(self.preview_layout);
+            set_status("Switching page…");
+        }
+        if !self.sessions.contains_key(key) {
+            let csproj = match find_csproj(project, path) {
+                Ok(csproj) => csproj,
                 Err(e) => {
-                    post_error(&view, &e.to_string());
+                    post_error(&e.to_string());
                     return;
                 }
             };
-            if let Err(e) = self.start_session(ctx, &path, &csproj, doc.version, &doc.text, &view) {
-                self.stop_session();
-                post_error(&view, &e.to_string());
+            if let Err(e) = self.start_session(ctx, key, path, &csproj, version, &text) {
+                self.sessions.remove(key);
+                post_error(&e.to_string());
                 return;
             }
         }
 
+        let stamp = {
+            self.touch_counter += 1;
+            self.touch_counter
+        };
         let mut died: Option<String> = None;
-        if let Some(session) = self.session.as_mut() {
-            if session.xaml_path != path {
-                session.xaml_path = path.clone();
-                session.version = None;
-                post_file(&view, &path);
-            }
+        if let Some(session) = self.sessions.get_mut(key) {
+            session.last_used = stamp;
 
             // Drain what the bridge printed since the last poll.
             let mut events: Vec<Value> = Vec::new();
             loop {
                 match session.child.poll(1_000_000) {
                     Ok(chunk) => {
+                        if !chunk.stderr.is_empty() {
+                            session.stderr_tail.push_str(&chunk.stderr);
+                            if session.stderr_tail.len() > 8000 {
+                                session.stderr_tail = tail(&session.stderr_tail, 6000);
+                            }
+                        }
                         if !chunk.stdout.is_empty() {
                             session.buf.push_str(&chunk.stdout);
                             while let Some(idx) = session.buf.find('\n') {
@@ -748,7 +1772,7 @@ impl Main {
                             }
                         }
                         if let Some(code) = chunk.status {
-                            died = Some(format!("The Avalonia previewer exited (code {code})."));
+                            died = Some(previewer_exited_message(i64::from(code), &session.stderr_tail));
                             break;
                         }
                         if chunk.stdout.is_empty() {
@@ -762,38 +1786,39 @@ impl Main {
                 }
             }
 
-            // Push changed XAML (including unsaved editor text).
-            if session.version != Some(doc.version) && died.is_none() {
-                let rel = rel_in_project(&session.project_dir, &path);
-                match send_update(session, &doc.text, &rel) {
-                    Ok(()) => session.version = Some(doc.version),
+            // Push changed XAML (including unsaved text and page switches) before
+            // handling frame events, so frames always match the current document.
+            if session.version != Some(version) && died.is_none() {
+                let rel = rel_in_project(&session.project_dir, path);
+                match send_update(session, &text, &rel) {
+                    Ok(()) => session.version = Some(version),
                     Err(e) => died = Some(format!("Cannot send XAML to the previewer: {e}")),
                 }
             }
 
+            let mut latest_frame: Option<(u32, u32, u32)> = None;
             for ev in events {
                 match ev.get("type").and_then(Value::as_str).unwrap_or("") {
                     "frame" => {
                         let seq = ev.get("seq").and_then(Value::as_u64).unwrap_or(0) as u32;
-                        let frame_path = join(&session.session_dir, "frame.png");
-                        if let Ok(bytes) = host::fs::read_bytes(&frame_path) {
-                            let data = format!("data:image/png;base64,{}", STANDARD.encode(&bytes));
-                            session.last_frame = Some((seq, data));
-                        }
+                        let width = ev.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+                        let height = ev.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+                        latest_frame = Some((seq, width, height));
                     }
+                    "viewport" => {}
                     "error" => {
                         let exception = ev.get("exception");
                         let line = exception.and_then(|e| e.get("line")).and_then(Value::as_u64);
                         let position = exception.and_then(|e| e.get("position")).and_then(Value::as_u64);
-                        post(&view, json!({
+                        post_page(json!({
                             "op": "error",
                             "message": ev.get("message").and_then(Value::as_str).unwrap_or("XAML error"),
                             "line": line,
                             "position": position,
                         }));
                     }
-                    "ok" => post(&view, json!({ "op": "ok" })),
-                    "ready" => set_status(&view, "Previewer ready"),
+                    "ok" => post_page(json!({ "op": "ok" })),
+                    "ready" => set_status("Previewer ready"),
                     "fatal" => {
                         let message = ev.get("message").and_then(Value::as_str).unwrap_or("Previewer failed to start").to_string();
                         died = Some(message);
@@ -801,7 +1826,14 @@ impl Main {
                     "host-exited" => {
                         if died.is_none() {
                             let code = ev.get("code").and_then(Value::as_i64).unwrap_or(-1);
-                            died = Some(format!("The Avalonia previewer exited (code {code})."));
+                            let detail = ev.get("detail").and_then(Value::as_str).unwrap_or("");
+                            let mut message = format!("The Avalonia previewer host exited (code {code}).");
+                            let detail = detail.trim();
+                            if !detail.is_empty() {
+                                message.push('\n');
+                                message.push_str(&tail(detail, 1200));
+                            }
+                            died = Some(message);
                         }
                     }
                     "log" => {
@@ -812,13 +1844,195 @@ impl Main {
                     _ => {}
                 }
             }
+
+            if let Some((seq, width, height)) = latest_frame {
+                let frame_path = join(&session.session_dir, "frame.png");
+                if let Ok(bytes) = host::fs::read_bytes(&frame_path) {
+                    let data = format!("data:image/png;base64,{}", STANDARD.encode(&bytes));
+                    let frame = Frame { seq, width, height, data };
+                    post_page(json!({
+                        "op": "frame",
+                        "seq": frame.seq,
+                        "width": frame.width,
+                        "height": frame.height,
+                        "data": frame.data,
+                    }));
+                    session.last_frame = Some(frame);
+                }
+            }
         }
 
-        self.deliver_frames(None);
-
         if let Some(message) = died {
-            self.stop_session();
-            post_error(&view, &message);
+            self.sessions.remove(key);
+            post_error(&message);
+        }
+    }
+
+    fn send_cached_frame(&self, key: &str) {
+        if let Some(frame) = self.sessions.get(key).and_then(|session| session.last_frame.clone()) {
+            post_page(json!({
+                "op": "frame",
+                "seq": frame.seq,
+                "width": frame.width,
+                "height": frame.height,
+                "data": frame.data,
+            }));
+        }
+    }
+
+    /// Handles a message from the preview web tab (`openidea.postMessage`).
+    fn handle_preview_message(&mut self, text: &str, ctx: &Invocation) {
+        let Ok(message) = serde_json::from_str::<Value>(text) else { return };
+        let op = message.get("op").and_then(Value::as_str).unwrap_or("");
+        let Some(project) = ctx.project() else { return };
+        let key = project_key(&project);
+        let enabled = preview_enabled();
+        if !enabled {
+            publish_preview_context(false);
+            self.enter_preview_disabled();
+            self.close_preview_tab(&key, false);
+            self.stop_all_sessions();
+            return;
+        }
+        publish_preview_context(true);
+        if self.preview_disabled {
+            self.preview_disabled = false;
+            self.builds.clear();
+        }
+        {
+            let state = self.touch_window(&key, &project);
+            if op == "hello" || state.active_xaml.is_none() {
+                if let Some(editor) = ctx.editor() {
+                    if is_axaml(&editor.path()) {
+                        state.active_xaml = Some(editor.path());
+                    }
+                }
+            }
+        }
+        // A live page means the preview tab is open (also after plugin reload).
+        if let Some(state) = self.windows.get_mut(&key) {
+            state.preview_open = true;
+            if state.active_xaml.is_none() {
+                if let Some(editor) = ctx.editor() {
+                    if is_axaml(&editor.path()) {
+                        state.active_xaml = Some(editor.path());
+                    }
+                }
+            }
+        }
+        if self.windows.get(&key).and_then(|state| state.active_xaml.clone()).is_none() {
+            if let Some(path) = active_axaml_from_editors() {
+                if let Some(state) = self.windows.get_mut(&key) {
+                    state.active_xaml = Some(path);
+                }
+            }
+        }
+        if self.preview_layout == PreviewLayout::EditorOnly {
+            self.close_preview_tab(&key, false);
+            self.stop_session(&key);
+            return;
+        }
+        match op {
+            "hello" => {
+                let path = self.windows.get(&key).and_then(|state| state.active_xaml.clone());
+                post_layout(self.preview_layout);
+                if let Some(path) = path {
+                    post_file(&path);
+                    self.poll_preview(ctx, &key, &project, &path);
+                    self.send_cached_frame(&key);
+                } else {
+                    set_status("Open an .axaml file to preview it.");
+                }
+                post_page(json!({ "op": "pong" }));
+            }
+            "poll" => {
+                let path = self.windows.get(&key).and_then(|state| state.active_xaml.clone());
+                if let Some(path) = path {
+                    self.poll_preview(ctx, &key, &project, &path);
+                } else {
+                    set_status("Open an .axaml file to preview it.");
+                }
+                post_page(json!({ "op": "pong" }));
+            }
+            "restart" => {
+                self.stop_session(&key);
+                self.builds.clear();
+                if let Some(path) = self.windows.get(&key).and_then(|state| state.active_xaml.clone()) {
+                    self.poll_preview(ctx, &key, &project, &path);
+                }
+                post_page(json!({ "op": "pong" }));
+            }
+            "input" => {
+                if !self.preview_disabled {
+                    if let Some(path) = self.windows.get(&key).and_then(|state| state.active_xaml.clone()) {
+                        if let Some(session) = self.sessions.get_mut(&key) {
+                            if same_path(&session.xaml_path, &path) {
+                                if let Ok(message) = forward_input_message(&message) {
+                                    let _ = session.child.write(&message);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "layout" => {
+                if let Some(mode) = message.get("mode").and_then(Value::as_str).and_then(PreviewLayout::parse) {
+                    self.apply_preview_layout(ctx, mode);
+                }
+            }
+            "open-file" => {
+                if let Some(path) = self.windows.get(&key).and_then(|state| state.active_xaml.clone()) {
+                    let _ = host::open_location(&path, 0, 0);
+                }
+            }
+            "open-settings" => {
+                if let Err(e) = host::open_settings(None) {
+                    set_status(&format!("Cannot open settings: {e}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_tab_closed(&mut self, ctx: &Invocation) {
+        let Some(project) = ctx.project() else { return };
+        let root_key = project_key(&project);
+        let Some(state) = self.windows.get_mut(&root_key) else { return };
+        if state.ignore_next_close {
+            state.ignore_next_close = false;
+            return;
+        }
+        state.preview_open = false;
+        self.stop_session(&root_key);
+    }
+
+    fn handle_preview_settings_changed(&mut self, ctx: &Invocation) {
+        let enabled = preview_enabled();
+        publish_preview_context(enabled);
+        if !enabled {
+            self.enter_preview_disabled();
+            self.stop_all_sessions();
+            if let Some(project) = ctx.project() {
+                let key = project_key(&project);
+                self.close_preview_tab(&key, false);
+            }
+            return;
+        }
+        if self.preview_disabled {
+            self.preview_disabled = false;
+            self.builds.clear();
+        }
+        if let Some(project) = ctx.project() {
+            let key = project_key(&project);
+            let active = self
+                .windows
+                .get(&key)
+                .and_then(|state| state.active_xaml.clone())
+                .or_else(|| ctx.editor().filter(|editor| is_axaml(&editor.path())).map(|editor| editor.path()))
+                .or_else(active_axaml_from_editors);
+            if let Some(path) = active {
+                self.on_active_editor(&project, &path);
+            }
         }
     }
 
@@ -830,15 +2044,11 @@ impl Main {
         symbols
     }
 
-    /// Generated properties/commands of the ViewModels belonging to an AXAML
-    /// document. The first call indexes likely ViewModel files; later calls
-    /// reuse the cached result until the project generation changes.
-    fn mvvm_symbols_for_document(&mut self, doc: &EditorDocument) -> Vec<MvvmMember> {
-        let Some(project) = host::project_of(&doc.path)
-            .or_else(|| host::projects().ok().and_then(|mut projects| projects.pop()))
-        else {
-            return Vec::new();
-        };
+    /// Indexes the C# files likely to hold a ViewModel for `doc` (once per
+    /// project generation). Returns the owning project for later file reads.
+    fn ensure_mvvm_cache(&mut self, doc: &EditorDocument) -> Option<Project> {
+        let project = host::project_of(&doc.path)
+            .or_else(|| host::projects().ok().and_then(|mut projects| projects.pop()))?;
         if let Some(generation) = project.generation().ok() {
             if self.mvvm.generation != Some(generation) {
                 self.mvvm.generation = Some(generation);
@@ -850,7 +2060,7 @@ impl Main {
             let stem = axaml_stem(&doc.path);
             let mut wanted: Vec<String> = Vec::new();
             if !data_type.is_empty() {
-                wanted.push(data_type.rsplit('.').next().unwrap_or(&data_type).to_ascii_lowercase());
+                wanted.push(simple_type_name(&data_type).to_ascii_lowercase());
             }
             if !stem.is_empty() {
                 wanted.push(format!("{}viewmodel", stem.to_ascii_lowercase()));
@@ -872,24 +2082,29 @@ impl Main {
                 if self.mvvm.files.contains_key(&path) {
                     continue;
                 }
-                let text = project
-                    .document(&path)
-                    .map(|d| d.text)
-                    .or_else(|_| project.read_file(&path))
-                    .unwrap_or_default();
-                if text.contains("ObservableProperty")
-                    || text.contains("RelayCommand")
-                    || text.contains("ICommand")
-                    || text.contains("IRelayCommand")
-                {
-                    self.mvvm.files.insert(path, scan_mvvm(&text));
-                }
+                let text = project.read_file(&path).unwrap_or_default();
+                self.mvvm.files.insert(path, scan_mvvm(&text));
             }
         }
+        Some(project)
+    }
+
+    /// Generated properties/commands of the ViewModels belonging to an AXAML
+    /// document. The first call indexes likely ViewModel files; later calls
+    /// reuse the cached result until the project generation changes.
+    fn mvvm_symbols_for_document(&mut self, doc: &EditorDocument) -> Vec<MvvmMember> {
+        self.ensure_mvvm_cache(doc);
         let mut members = Vec::new();
         for symbols in self.mvvm.files.values() {
             members.extend(symbols.commands.iter().cloned());
             members.extend(symbols.properties.iter().cloned());
+            members.extend(
+                symbols
+                    .declarations
+                    .iter()
+                    .filter(|m| !m.detail.starts_with("Method "))
+                    .cloned(),
+            );
         }
         members
     }
@@ -1066,7 +2281,11 @@ impl Main {
         let line_start = doc.text[..offset].rfind('\n').map_or(0, |i| i + 1);
         let line_prefix = &doc.text[line_start..offset];
         let lower_prefix = prefix.to_ascii_lowercase();
-        let binding_start = line_prefix.rfind("{Binding").or_else(|| line_prefix.rfind("{x:Bind"));
+        let line_lower = line_prefix.to_ascii_lowercase();
+        let binding_start = ["{binding", "{compiledbinding", "{reflectionbinding", "{x:bind"]
+            .iter()
+            .filter_map(|marker| line_lower.rfind(marker))
+            .max();
         let in_binding = binding_start.is_some_and(|i| !line_prefix[i..].contains('}'));
         let members = self.mvvm_symbols_for_document(doc);
         let mut items = Vec::new();
@@ -1087,7 +2306,6 @@ impl Main {
                 );
             }
         } else {
-            let line_lower = line_prefix.to_ascii_lowercase();
             if line_lower.contains("command=") || lower_prefix.starts_with("command") {
                 for member in members.iter().filter(|m| m.is_command) {
                     let insert = format!("Command=\"{{Binding {}}}\"", member.name);
@@ -1123,6 +2341,14 @@ impl Main {
                     replace,
                 );
             }
+        }
+        for item in &mut items {
+            let filter_label = if item.label == "Avalonia Button with generated command" {
+                "Button"
+            } else {
+                &item.label
+            };
+            item.filter_text = case_matching_filter(filter_label, prefix);
         }
         items
     }
@@ -1193,6 +2419,52 @@ impl Main {
         out
     }
 
+    fn create_paired_files(
+        &mut self,
+        ctx: &Invocation,
+        arg: Option<&str>,
+        kind: &str,
+    ) -> Result<Option<String>, Error> {
+        let Some(project) = ctx.project() else {
+            host::notify(
+                NotificationLevel::Warning,
+                "Avalonia",
+                "Open a folder first, then add an Avalonia file from the Project view.",
+            );
+            return Ok(None);
+        };
+        let dir = target_dir_from(ctx, arg, &project)?;
+        let namespace = namespace_for_dir(&project, &dir)?;
+        let default_name = if kind == "Window" { "Window1" } else { "UserControl1" };
+        let Some(input) = host::input(&format!("Avalonia: new {kind} name"), Some(default_name))? else {
+            return Ok(None);
+        };
+        let mut name = input.trim();
+        if let Some(stem) = name.strip_suffix(".axaml.cs").or_else(|| name.strip_suffix(".axaml")) {
+            name = stem;
+        }
+        validate_class_name(name)?;
+        let name = name.to_string();
+
+        let axaml_path = join(&dir, &format!("{name}.axaml"));
+        let code_path = join(&dir, &format!("{name}.axaml.cs"));
+        for path in [&axaml_path, &code_path] {
+            if project.exists(path).unwrap_or(false) {
+                return Err(Error::Failed(format!("{path} already exists.")));
+            }
+        }
+        let (axaml, code_behind) = paired_file_contents(kind, &name, &namespace);
+        project.write_file(&axaml_path, &axaml)?;
+        project.write_file(&code_path, &code_behind)?;
+        let _ = host::open_location(&axaml_path, 0, 0);
+        host::notify(
+            NotificationLevel::Info,
+            "Avalonia files created",
+            &format!("{axaml_path}\n{code_path}\nNamespace: {namespace}"),
+        );
+        Ok(None)
+    }
+
     fn new_project(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
         let Some(project) = ctx.project() else {
             host::notify(
@@ -1250,11 +2522,14 @@ impl Main {
             }
         }
         task.report(1, Some(2), Some("Running dotnet new"));
-        let out = host::run_command(
-            &Command::new("dotnet").args(["new", &template, "-o", &name, "-n", &name, "--no-restore"]),
-            Some(&project),
-            None,
-        )?;
+        let mut command = Command::new("dotnet").args(["new", &template, "-o", &name, "-n", &name, "--no-restore"]);
+        // Avalonia 12 templates default to net11.0 even when the selected SDK is
+        // .NET 10; ask for net10.0 explicitly so new projects build on the
+        // minimum supported SDK (and on Windows 10 machines with .NET 10 only).
+        if dotnet_sdk_major(&project).is_some_and(|major| major <= 10) {
+            command = command.arg("-f").arg("net10.0");
+        }
+        let out = host::run_command(&command, Some(&project), None)?;
         if out.status != Some(0) {
             return Err(Error::Failed(format!(
                 "dotnet new {template} failed:\n{}",
@@ -1270,6 +2545,457 @@ impl Main {
         let _ = host::open_project(&new_dir, true);
         Ok(None)
     }
+
+    /// Go to Definition for `.axaml`: bindings to ViewModel members (including
+    /// generator-produced ones), event handlers and types in code-behind, and
+    /// `StaticResource`/element-name references in the same document.
+    fn axaml_definition(&mut self, doc: &EditorDocument, at: Position) -> Vec<Location> {
+        let Some(offset) = text::offset(&doc.text, at) else { return Vec::new() };
+        let Some((word_start, _word_end, word)) = xaml_word_at(&doc.text, offset) else {
+            return Vec::new();
+        };
+        let word_lower = word.to_ascii_lowercase();
+        if matches!(
+            word_lower.as_str(),
+            "binding" | "compiledbinding" | "reflectionbinding" | "x:bind" | "staticresource" | "dynamicresource"
+        ) {
+            return Vec::new();
+        }
+
+        let project = self.ensure_mvvm_cache(doc);
+        let line_start = doc.text[..word_start].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = doc.text[offset..].find('\n').map_or(doc.text.len(), |i| offset + i);
+        let line = &doc.text[line_start..line_end];
+        let before_offset = &doc.text[line_start..offset];
+        let lower_before = before_offset.to_ascii_lowercase();
+        let binding_open = ["{binding", "{compiledbinding", "{reflectionbinding", "{x:bind"]
+            .iter()
+            .filter_map(|marker| lower_before.rfind(marker))
+            .max();
+        let in_binding = binding_open.is_some_and(|i| !lower_before[i..].contains('}'));
+
+        if in_binding {
+            if let Some(location) = self.resolve_member_definition(doc, &word, project.as_ref()) {
+                return vec![location];
+            }
+        }
+
+        let rel = offset.saturating_sub(line_start);
+        if let Some((attr, value)) = attribute_value_at(line, rel) {
+            let attr_lower = attr.to_ascii_lowercase();
+            if attr_lower == "x:class" || attr_lower.ends_with(":class") {
+                if let Some(location) = self.resolve_type_definition(doc, &word, project.as_ref()) {
+                    return vec![location];
+                }
+            }
+            if attr_lower == "x:datatype" || attr_lower.ends_with(":datatype") {
+                if let Some(location) = self.resolve_type_definition(doc, &word, project.as_ref()) {
+                    return vec![location];
+                }
+            }
+            if value.trim() == word {
+                // Event handlers (`Click="OnSaveClick"`) live in the code-behind.
+                if let Some(project) = project.as_ref() {
+                    let code_path = format!("{}.cs", doc.path);
+                    if let Some(text) = read_project_text(project, &code_path) {
+                        if let Some(location) = find_csharp_member(&text, &code_path, &word, true) {
+                            return vec![location];
+                        }
+                    }
+                }
+                if let Some(location) = self.resolve_member_definition(doc, &word, project.as_ref()) {
+                    return vec![location];
+                }
+                if let Some(location) = self.resolve_type_definition(doc, &word, project.as_ref()) {
+                    return vec![location];
+                }
+            }
+        }
+
+        let is_resource_ref = ["{staticresource", "{dynamicresource"]
+            .iter()
+            .any(|marker| lower_before.rfind(marker).is_some_and(|i| !lower_before[i..].contains('}')));
+        let is_element_ref = lower_before.ends_with('#')
+            || ["elementname=", "#"]
+                .iter()
+                .any(|marker| lower_before.rfind(marker).is_some_and(|i| !lower_before[i..].contains('}')));
+        if is_resource_ref || is_element_ref {
+            if let Some(location) = find_element_or_key(&doc.text, &doc.path, &word, is_resource_ref) {
+                return vec![location];
+            }
+        }
+
+        if let Some(location) = self.resolve_type_definition(doc, &word, project.as_ref()) {
+            return vec![location];
+        }
+        if let Some(location) = self.avalonia_metadata_definition(doc, word_start, &word) {
+            return vec![location];
+        }
+        if let Some(location) = self.resolve_member_definition(doc, &word, project.as_ref()) {
+            return vec![location];
+        }
+        if let Some(location) = find_element_or_key(&doc.text, &doc.path, &word, true) {
+            return vec![location];
+        }
+        Vec::new()
+    }
+
+    fn resolve_member_definition(
+        &self,
+        doc: &EditorDocument,
+        name: &str,
+        project: Option<&Project>,
+    ) -> Option<Location> {
+        let data_type = xaml_data_type(&doc.text).map(|value| simple_type_name(&value).to_ascii_lowercase());
+        let stem_lower = axaml_stem(&doc.path).to_ascii_lowercase();
+        let code_path = format!("{}.cs", doc.path);
+        let prefer_code_behind = data_type.as_deref() == Some(stem_lower.as_str());
+
+        if prefer_code_behind {
+            if let Some(project) = project {
+                if let Some(text) = read_project_text(project, &code_path) {
+                    if let Some(location) = find_csharp_member(&text, &code_path, name, false) {
+                        return Some(location);
+                    }
+                }
+            }
+        }
+
+        let mut paths: Vec<String> = self.mvvm.files.keys().cloned().collect();
+        paths.sort_by_key(|path| {
+            let stem = base_name(path)
+                .rsplit_once('.')
+                .map(|(stem, _)| stem)
+                .unwrap_or(path)
+                .to_ascii_lowercase();
+            if data_type.as_deref() == Some(stem.as_str()) {
+                0
+            } else if stem == format!("{stem_lower}viewmodel") {
+                1
+            } else if stem == stem_lower {
+                2
+            } else if stem.contains("viewmodel") {
+                3
+            } else {
+                4
+            }
+        });
+        for path in paths {
+            let Some(symbols) = self.mvvm.files.get(&path) else { continue };
+            let member = symbols
+                .commands
+                .iter()
+                .chain(symbols.properties.iter())
+                .chain(symbols.hooks.iter())
+                .chain(symbols.declarations.iter())
+                .find(|member| member.name.eq_ignore_ascii_case(name));
+            if let Some(member) = member {
+                return Some(Location {
+                    path: path.clone(),
+                    range: Range::new(
+                        Position::new(member.line, member.column),
+                        Position::new(member.line, member.column + utf16_len(&member.name)),
+                    ),
+                });
+            }
+        }
+
+        if !prefer_code_behind {
+            if let Some(project) = project {
+                if let Some(text) = read_project_text(project, &code_path) {
+                    if let Some(location) = find_csharp_member(&text, &code_path, name, false) {
+                        return Some(location);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_type_definition(
+        &self,
+        doc: &EditorDocument,
+        name: &str,
+        project: Option<&Project>,
+    ) -> Option<Location> {
+        let code_path = format!("{}.cs", doc.path);
+        if let Some(project) = project {
+            if let Some(text) = read_project_text(project, &code_path) {
+                if let Some(location) = find_csharp_type(&text, &code_path, name) {
+                    return Some(location);
+                }
+            }
+        }
+        for (path, symbols) in &self.mvvm.files {
+            if let Some(member) = symbols.types.iter().find(|member| member.name == name) {
+                return Some(Location {
+                    path: path.clone(),
+                    range: Range::new(
+                        Position::new(member.line, member.column),
+                        Position::new(member.line, member.column + utf16_len(&member.name)),
+                    ),
+                });
+            }
+        }
+        if let Some(project) = project {
+            if let Ok(files) = project.find_files(&format!("**/{name}.cs"), 8) {
+                for path in files {
+                    if let Some(text) = read_project_text(project, &path) {
+                        if let Some(location) = find_csharp_type(&text, &path, name) {
+                            return Some(location);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn ensure_metadata(&mut self) {
+        if self.metadata.is_none() {
+            self.metadata = Some(
+                serde_json::from_str(include_str!("avalonia_metadata.json")).unwrap_or_else(|e| {
+                    host::log(LogLevel::Debug, &format!("Cannot parse embedded Avalonia metadata: {e}"));
+                    Vec::new()
+                }),
+            );
+        }
+    }
+
+    fn metadata_type_by_name(&self, name: &str) -> Option<MetadataType> {
+        let types = self.metadata.as_ref()?;
+        let name = name.rsplit(':').next().unwrap_or(name);
+        if let Some(ty) = types.iter().find(|ty| ty.n == name) {
+            return Some(ty.clone());
+        }
+        let mut fallback = None;
+        for ty in types {
+            if ty.s == name || ty.s.eq_ignore_ascii_case(name) {
+                if ty.n.starts_with("Avalonia.Controls.") {
+                    return Some(ty.clone());
+                }
+                if fallback.is_none() {
+                    fallback = Some(ty);
+                }
+            }
+        }
+        fallback.cloned()
+    }
+
+    fn metadata_member_owner(&self, owner: &str, member: &str) -> Option<(MetadataType, String)> {
+        let mut current = self.metadata_type_by_name(owner)?;
+        for _ in 0..16 {
+            let found = current
+                .m
+                .iter()
+                .find(|m| m.n.eq_ignore_ascii_case(member))
+                .map(|m| m.n.clone());
+            if let Some(name) = found {
+                return Some((current, name));
+            }
+            let property_field = format!("{member}Property");
+            let found = current
+                .m
+                .iter()
+                .find(|m| m.n.eq_ignore_ascii_case(&property_field))
+                .map(|m| m.n.clone());
+            if let Some(name) = found {
+                return Some((current, name));
+            }
+            if current.b.is_empty() {
+                break;
+            }
+            current = self.metadata_type_by_name(&current.b)?;
+        }
+        None
+    }
+
+    fn metadata_type_location(&mut self, name: &str) -> Option<Location> {
+        let ty = self.metadata_type_by_name(name)?;
+        let path = write_metadata_stub(&ty)?;
+        let (_, _, class_line, class_col) = render_metadata_stub(&ty);
+        Some(Location {
+            path,
+            range: Range::new(
+                Position::new(class_line, class_col),
+                Position::new(class_line, class_col + utf16_len(&ty.s)),
+            ),
+        })
+    }
+
+    fn metadata_member_location(&mut self, owner: &str, member: &str) -> Option<Location> {
+        let (ty, member_name) = self.metadata_member_owner(owner, member)?;
+        let path = write_metadata_stub(&ty)?;
+        let (_, members, _, _) = render_metadata_stub(&ty);
+        let (_, line, column) = members
+            .into_iter()
+            .find(|(name, _, _)| name.eq_ignore_ascii_case(&member_name))?;
+        Some(Location {
+            path,
+            range: Range::new(
+                Position::new(line, column),
+                Position::new(line, column + utf16_len(&member_name)),
+            ),
+        })
+    }
+
+    fn avalonia_metadata_definition(
+        &mut self,
+        doc: &EditorDocument,
+        word_start: usize,
+        word: &str,
+    ) -> Option<Location> {
+        self.ensure_metadata();
+        if self.metadata.as_ref().is_none_or(Vec::is_empty) {
+            return None;
+        }
+        let text = &doc.text;
+        let before_word = text.get(..word_start)?;
+        let lt = before_word.rfind('<')?;
+        if before_word.rfind('>').is_some_and(|gt| gt > lt) {
+            return None;
+        }
+        let tag_start = lt + 1;
+        let region = text.get(tag_start..)?;
+        let leading = region.len() - region.trim_start().len();
+        let name_start = tag_start + leading;
+        let rest = text.get(name_start..)?;
+        if rest.starts_with('/') || rest.starts_with('!') || rest.starts_with('?') {
+            return None;
+        }
+        let name_len = rest
+            .char_indices()
+            .take_while(|(_, c)| c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
+            .last()
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0);
+        if name_len == 0 {
+            return None;
+        }
+        let tag_qname = &text[name_start..name_start + name_len];
+        if word_start >= name_start && word_start < name_start + name_len {
+            let short = tag_qname.rsplit(':').next().unwrap_or(tag_qname);
+            return self.metadata_type_location(short);
+        }
+
+        // Attribute name under the caret inside the current tag.
+        let mut token_start = word_start;
+        while token_start > tag_start {
+            let Some(prev) = text[..token_start].chars().next_back() else { break };
+            if prev.is_whitespace() || prev == '<' {
+                break;
+            }
+            token_start -= prev.len_utf8();
+        }
+        if token_start < name_start + name_len {
+            return None;
+        }
+        let mut token_end = word_start;
+        while token_end < text.len() {
+            let Some(ch) = text[token_end..].chars().next() else { break };
+            if ch.is_whitespace() || matches!(ch, '=' | '>' | '<' | '/' | '"' | '\'') {
+                break;
+            }
+            token_end += ch.len_utf8();
+        }
+        let token = text.get(token_start..token_end)?;
+        if token.contains('{') || token.contains('"') || token.contains('\'') || token.starts_with('/') {
+            return None;
+        }
+        let after = text.get(token_end..)?.trim_start();
+        if !after.starts_with('=') {
+            return None;
+        }
+
+        let owner_short = tag_qname.rsplit(':').next().unwrap_or(tag_qname);
+        if let Some(dot) = token.rfind('.') {
+            let owner = &token[..dot];
+            let member = &token[dot + 1..];
+            let dot_abs = token_start + dot;
+            if word_start + word.len() <= dot_abs {
+                let owner_short = owner.rsplit(':').next().unwrap_or(owner);
+                return self.metadata_type_location(owner_short);
+            }
+            if owner.starts_with("x:") || owner.starts_with("mc:") || owner.starts_with("d:") {
+                return None;
+            }
+            let owner_short = owner.rsplit(':').next().unwrap_or(owner);
+            return self.metadata_member_location(owner_short, member);
+        }
+        if let Some((prefix, _)) = token.split_once(':') {
+            if matches!(prefix, "x" | "mc" | "d" | "design" | "xmlns" | "xml") {
+                return None;
+            }
+        }
+        self.metadata_member_location(owner_short, token)
+    }
+}
+
+fn render_metadata_stub(ty: &MetadataType) -> (String, Vec<(String, u32, u32)>, u32, u32) {
+    let namespace = ty.n.rsplit_once('.').map(|(namespace, _)| namespace).unwrap_or("");
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("// Avalonia metadata as source (generated by the Avalonia UI plugin)".to_string());
+    lines.push(String::new());
+    let indent = if namespace.is_empty() { "" } else { "    " };
+    if !namespace.is_empty() {
+        lines.push(format!("namespace {namespace}"));
+        lines.push("{".to_string());
+    }
+    let base = if ty.b.is_empty() { String::new() } else { format!(" : {}", ty.b) };
+    let class_line = lines.len() as u32;
+    let class_text = format!("{indent}public {} {}{base}", ty.k, ty.s);
+    let class_col = class_text
+        .find(&ty.s)
+        .map(|i| class_text[..i].chars().map(|c| c.len_utf16() as u32).sum())
+        .unwrap_or(0);
+    lines.push(class_text);
+    lines.push(format!("{indent}{{"));
+    let member_indent = format!("{indent}    ");
+    let mut members = Vec::new();
+    for member in &ty.m {
+        let line = match member.k.as_str() {
+            "P" => format!("{member_indent}public {} {} {{ get; set; }}", member.s, member.n),
+            "F" => format!("{member_indent}public {} {};", member.s, member.n),
+            "E" => format!("{member_indent}public event {} {};", member.s, member.n),
+            _ => {
+                let (ret, params) = member.s.split_once('(').unwrap_or((member.s.as_str(), ")"));
+                format!(
+                    "{member_indent}public {} {}({}) {{ }}",
+                    ret.trim(),
+                    member.n,
+                    params.trim_end_matches(')')
+                )
+            }
+        };
+        let line_no = lines.len() as u32;
+        let column = find_identifier(&line, &member.n)
+            .map(|i| line[..i].chars().map(|c| c.len_utf16() as u32).sum())
+            .unwrap_or(0);
+        members.push((member.n.clone(), line_no, column));
+        lines.push(line);
+    }
+    lines.push(format!("{indent}}}"));
+    if !namespace.is_empty() {
+        lines.push("}".to_string());
+    }
+    lines.push(String::new());
+    (lines.join("\n"), members, class_line, class_col)
+}
+
+fn write_metadata_stub(ty: &MetadataType) -> Option<String> {
+    let dir = host::fs::plugin_dir().ok()?;
+    let safe: String = ty
+        .n
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .collect();
+    let path = join(&dir, &format!("AvaloniaMetadata-{safe}.cs"));
+    let (text, _, _, _) = render_metadata_stub(ty);
+    let up_to_date = host::fs::read_file(&path).ok().as_deref() == Some(text.as_str());
+    if !up_to_date {
+        host::fs::write_file(&path, &text).ok()?;
+    }
+    Some(path)
 }
 
 fn csharp_diagnostics(doc: &EditorDocument) -> Vec<Diagnostic> {
@@ -1374,6 +3100,13 @@ impl Providers for Main {
             _ => Vec::new(),
         }
     }
+
+    fn definition(&mut self, doc: &EditorDocument, at: Position) -> Vec<Location> {
+        match doc.language.as_str() {
+            "axaml" | "xaml" => self.axaml_definition(doc, at),
+            _ => Vec::new(),
+        }
+    }
 }
 
 impl DiagnosticsProvider for Main {
@@ -1390,97 +3123,230 @@ impl DiagnosticsProvider for Main {
 }
 
 impl Plugin for Main {
-    fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
-        match id {
-            "preview" => {
-                match ctx.editor() {
-                    Some(editor) if is_axaml(&editor.path()) => {}
-                    _ => {
-                        host::notify(NotificationLevel::Info, "Avalonia", "Open an .axaml file, then run Avalonia: Preview Current XAML.");
-                        return Ok(None);
+    fn activate(&mut self, ctx: &Context) -> Result<(), Error> {
+        self.ensure_metadata();
+        self.preview_layout = load_preview_layout();
+        let enabled = preview_enabled();
+        self.preview_disabled = !enabled;
+        publish_preview_context(enabled);
+        // Follow the focused/previewed document and the preview setting. Subscribing
+        // is best-effort so an older host without some event kinds still works.
+        for kind in [
+            EventKind::EditorFocused,
+            EventKind::FileOpened,
+            EventKind::SettingsChanged,
+            EventKind::ProjectClosed,
+        ] {
+            let _ = host::subscribe(kind);
+        }
+        if ctx.has("project.write") {
+            apply_case_insensitive_completion_to_open_projects();
+        }
+        if ctx.has("process:dotnet") {
+            ensure_axsg_lsp();
+        }
+        Ok(())
+    }
+
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        for event in events {
+            match event {
+                Event::EditorFocused(Some(path)) if is_axaml(path) => {
+                    if let Some(project) = ctx.project() {
+                        self.on_active_editor(&project, path);
                     }
                 }
-                self.active_view = VIEW.to_string();
-                host::reveal_view(VIEW)?;
-                post(VIEW, json!({ "op": "wake" }));
+                Event::FileOpened(path) if is_axaml(path) => {
+                    // Backup for hosts that only report file-opened: act when the file
+                    // is also the focused editor.
+                    if let Some(project) = ctx.project() {
+                        if active_axaml_from_editors().is_some_and(|active| same_path(&active, path)) {
+                            self.on_active_editor(&project, path);
+                        }
+                    }
+                }
+                Event::ProjectClosed(root) => {
+                    let key = norm(root).to_ascii_lowercase();
+                    self.windows.remove(&key);
+                    self.sessions.remove(&key);
+                }
+                Event::Timer(id) if id == PREVIEW_RELAYOUT_TIMER => {
+                    if self.preview_layout == PreviewLayout::PreviewOnly && preview_enabled() {
+                        if let Some(project) = ctx.project() {
+                            let key = project_key(&project);
+                            let path = ctx
+                                .editor()
+                                .filter(|editor| is_axaml(&editor.path()))
+                                .map(|editor| editor.path())
+                                .or_else(|| self.windows.get(&key).and_then(|state| state.active_xaml.clone()))
+                                .or_else(active_axaml_from_editors);
+                            if let Some(path) = path {
+                                self.place_preview_tab(&key, &path, TabPlacement::Active, true);
+                            }
+                        }
+                    }
+                }
+                Event::Other { kind, .. } if kind == "settings-changed" => {
+                    self.handle_preview_settings_changed(ctx);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+        match id {
+            "preview" => {
+                if !preview_enabled() {
+                    host::notify(NotificationLevel::Info, "Avalonia", preview_disabled_notice());
+                    let _ = host::open_settings(None);
+                    return Ok(None);
+                }
+                let Some(editor) = ctx.editor().filter(|editor| is_axaml(&editor.path())) else {
+                    host::notify(NotificationLevel::Info, "Avalonia", "Open an .axaml file, then run Avalonia: Preview Current XAML.");
+                    return Ok(None);
+                };
+                let Some(project) = ctx.project() else {
+                    host::notify(NotificationLevel::Info, "Avalonia", "Open a folder to preview Avalonia XAML.");
+                    return Ok(None);
+                };
+                let path = editor.path();
+                let key = project_key(&project);
+                {
+                    let state = self.touch_window(&key, &project);
+                    state.active_xaml = Some(path.clone());
+                }
+                if self.preview_disabled {
+                    self.preview_disabled = false;
+                    self.builds.clear();
+                }
+                if self.preview_layout == PreviewLayout::EditorOnly {
+                    // Explicitly asking for the preview switches the global layout back.
+                    self.preview_layout = PreviewLayout::Split;
+                    save_preview_layout(self.preview_layout);
+                }
+                match self.preview_layout {
+                    PreviewLayout::PreviewOnly => self.place_preview_tab(&key, &path, TabPlacement::Active, true),
+                    _ => self.place_preview_tab(&key, &path, TabPlacement::BesideRight, true),
+                }
                 Ok(None)
             }
             "restart-preview" => {
-                self.stop_session();
+                if !preview_enabled() {
+                    self.stop_all_sessions();
+                    self.builds.clear();
+                    self.preview_disabled = true;
+                    host::notify(NotificationLevel::Info, "Avalonia", preview_disabled_notice());
+                    let _ = host::open_settings(None);
+                    return Ok(None);
+                }
+                let Some(project) = ctx.project() else {
+                    self.stop_all_sessions();
+                    self.builds.clear();
+                    return Ok(None);
+                };
+                let key = project_key(&project);
+                self.stop_session(&key);
                 self.builds.clear();
-                if self.active_view == EDITOR_VIEW {
-                    // Restart from the split editor's toolbar: wake that view,
-                    // don't steal focus by revealing the tool window.
-                    post(EDITOR_VIEW, json!({ "op": "wake" }));
-                } else {
-                    self.active_view = VIEW.to_string();
-                    host::reveal_view(VIEW)?;
-                    post(VIEW, json!({ "op": "wake" }));
+                if self.preview_layout == PreviewLayout::EditorOnly {
+                    host::notify(
+                        NotificationLevel::Info,
+                        "Avalonia",
+                        "The preview is in Editor Only layout. Run Avalonia: Preview Layout… to show it again.",
+                    );
+                    return Ok(None);
+                }
+                let active = ctx
+                    .editor()
+                    .filter(|editor| is_axaml(&editor.path()))
+                    .map(|editor| editor.path())
+                    .or_else(|| self.windows.get(&key).and_then(|state| state.active_xaml.clone()))
+                    .or_else(active_axaml_from_editors);
+                if let Some(path) = active {
+                    {
+                        let state = self.touch_window(&key, &project);
+                        state.active_xaml = Some(path.clone());
+                    }
+                    self.open_or_follow_preview_tab(&key, &path, false);
+                    post_page(json!({ "op": "wake" }));
                 }
                 Ok(None)
             }
+            "preview-layout" => {
+                let Some(choice) = host::pick(
+                    "Avalonia: Preview layout",
+                    &[
+                        PickItem::new("editor", "Editor Only").description("Close the preview tab and show only the editor"),
+                        PickItem::new("split", "Editor and Preview").description("Open the preview beside the editor on the right"),
+                        PickItem::new("preview", "Preview Only").description("Show the preview in the editor group"),
+                    ],
+                )? else {
+                    return Ok(None);
+                };
+                if let Some(layout) = PreviewLayout::parse(&choice) {
+                    self.apply_preview_layout(ctx, layout);
+                }
+                Ok(None)
+            }
+            "preview-settings" => {
+                host::open_settings(None)?;
+                Ok(None)
+            }
             "new-project" => self.new_project(ctx),
+            "new-user-control" => self.create_paired_files(ctx, arg, "UserControl"),
+            "new-window" => self.create_paired_files(ctx, arg, "Window"),
             other => Err(Error::NotFound(format!("command {other}"))),
         }
     }
 }
 
 impl Views for Main {
-    fn render(&mut self, view: &str, _viewport: Option<Viewport>, _ctx: &Invocation) -> Result<View, Error> {
-        if view != VIEW && view != EDITOR_VIEW {
-            return Err(Error::NotFound(view.into()));
-        }
-        // Both declarations are web views; this body is only a fallback.
+    fn render(&mut self, _view: &str, _viewport: Option<Viewport>, _ctx: &Invocation) -> Result<View, Error> {
+        // The preview is a web tab declared under [[contributes.webTabs]].
         Ok(View::new(Body::Message("Avalonia Preview".into())))
     }
 
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
-        if view != VIEW && view != EDITOR_VIEW {
+        if view != PREVIEW_TAB_ID {
             return Ok(());
         }
-        // The frontend delivers replies by `pluginId/view`: remember which
-        // frame is talking so pongs, frames and errors go back to it.
-        self.active_view = view.to_string();
-        if !self.seen_views.iter().any(|v| v == view) {
-            self.seen_views.push(view.to_string());
-        }
-        let ViewEvent::Message(text) = event else {
-            return Ok(());
-        };
-        let Ok(message) = serde_json::from_str::<Value>(&text) else {
-            return Ok(());
-        };
-        match message.get("op").and_then(Value::as_str).unwrap_or("") {
-            "hello" => {
-                // A page that just mounted may have lost its frame or file label.
-                if let Some(editor) = ctx.editor() {
-                    post_file(view, &editor.path());
-                } else if let Some(session) = &self.session {
-                    post_file(view, &session.xaml_path);
-                }
-                self.deliver_frames(Some(view));
-                self.poll(ctx);
-                post(view, json!({ "op": "pong" }));
+        if let Some(message) = event.tab_message() {
+            if message.key == PREVIEW_TAB_KEY {
+                self.handle_preview_message(&message.text, ctx);
             }
-            "poll" => {
-                self.poll(ctx);
-                post(view, json!({ "op": "pong" }));
-            }
-            "restart" => {
-                self.stop_session();
-                self.builds.clear();
-                self.poll(ctx);
-                post(view, json!({ "op": "pong" }));
-            }
-            "open-file" => {
-                if let Some(session) = &self.session {
-                    let _ = host::open_location(&session.xaml_path, 0, 0);
+        } else if let Some(visibility) = event.tab_visibility() {
+            if visibility.key == PREVIEW_TAB_KEY && visibility.visible {
+                if let Some(project) = ctx.project() {
+                    let key = project_key(&project);
+                    let state = self.touch_window(&key, &project);
+                    state.preview_open = true;
                 }
             }
-            _ => {}
+        } else if let Some(key) = event.tab_closed() {
+            if key == PREVIEW_TAB_KEY {
+                self.handle_tab_closed(ctx);
+            }
         }
         Ok(())
     }
+}
+
+/// Builds the bridge stdin message for an input event. Only known fields are
+/// copied, so the web page cannot inject other bridge operations.
+fn forward_input_message(message: &Value) -> Result<String, Error> {
+    let Some(kind) = message.get("kind").and_then(Value::as_str) else {
+        return Err(Error::Failed("input event without kind".into()));
+    };
+    let allowed = ["x", "y", "dx", "dy", "button", "key", "physicalKey", "keySymbol", "text", "modifiers"];
+    let mut fields = serde_json::Map::new();
+    for key in allowed {
+        if let Some(value) = message.get(key) {
+            fields.insert(key.to_string(), value.clone());
+        }
+    }
+    fields.insert("op".into(), json!("input"));
+    fields.insert("kind".into(), json!(kind));
+    Ok(Value::Object(fields).to_string())
 }
 
 register_plugin!(Main, views, providers, diagnostics);
@@ -1562,5 +3428,410 @@ public partial class MainViewModel : ObservableObject
         let diagnostics = csharp_diagnostics(&doc);
         assert!(diagnostics.iter().any(|d| d.code.as_deref() == Some("AVMVVM001")));
         assert!(diagnostics.iter().any(|d| d.code.as_deref() == Some("AVMVVM003")));
+    }
+
+    #[test]
+    fn parses_project_view_command_paths() {
+        assert_eq!(command_path(Some(r"/p/Views")), Some("/p/Views".into()));
+        assert_eq!(
+            command_path(Some(r#"{"path":"/p/Views/UserControl1.axaml","paths":["/p/Views/UserControl1.axaml"]}"#)),
+            Some("/p/Views/UserControl1.axaml".into())
+        );
+        assert_eq!(
+            command_path(Some(r#"{"paths":["/p/Views","/p/Other"]}"#)),
+            Some("/p/Views".into())
+        );
+        assert_eq!(command_path(Some(r#""/p/Views""#)), Some("/p/Views".into()));
+        assert_eq!(command_path(Some(r#"["/p/Views"]"#)), Some("/p/Views".into()));
+    }
+
+    #[test]
+    fn infers_namespace_segments() {
+        assert_eq!(
+            extract_root_namespace("<Project>\n  <RootNamespace>My.App</RootNamespace>\n</Project>"),
+            Some("My.App".into())
+        );
+        assert_eq!(
+            extract_root_namespace("<Project>\n  <RootNamespace>\n    My.App\n  </RootNamespace>\n</Project>"),
+            Some("My.App".into())
+        );
+        assert_eq!(expand_root_namespace("$(MSBuildProjectName).Views", "Demo"), "Demo.Views");
+        assert_eq!(sanitize_namespace_segment("View Models"), "View_Models");
+        assert_eq!(sanitize_namespace_segment("2d"), "_2d");
+        assert_eq!(sanitize_namespace_segment("视图"), "视图");
+        assert_eq!(relative_dir(r"D:\src\App", r"D:\src\App\Views\Shared"), "Views/Shared");
+        assert_eq!(relative_dir("D:/src/App", "D:/src/App"), "");
+        assert_eq!(relative_dir("D:/src/App", "D:/src/App2/Views"), "");
+        assert_eq!(relative_dir("D:/src/App", "d:/SRC/app/Views"), "Views");
+        assert!(validate_class_name("LoginView").is_ok());
+        assert!(validate_class_name("登录视图").is_ok());
+        assert!(validate_class_name("1Login").is_err());
+        assert!(validate_class_name("Login-View").is_err());
+    }
+
+    #[test]
+    fn completion_filter_works_regardless_of_case() {
+        assert_eq!(
+            case_matching_filter("OpenWebUrlCommand", "open"),
+            Some("openWebUrlCommand".into())
+        );
+        assert_eq!(
+            case_matching_filter("OpenWebUrlCommand", "OPEN"),
+            Some("OPENWebUrlCommand".into())
+        );
+        assert_eq!(case_matching_filter("OpenWebUrlCommand", "Open"), None);
+        assert_eq!(case_matching_filter("Button", "bu"), Some("button".into()));
+        assert_eq!(case_matching_filter("Button", "buX"), None);
+        assert_eq!(case_matching_filter("Button", ""), None);
+    }
+
+    #[test]
+    fn locates_xaml_words_and_attribute_values() {
+        let line = r#"<Button Command="{Binding OpenWebUrlCommand}" Click="OnOpenClick" />"#;
+        let binding_at = line.find("WebUrl").unwrap();
+        assert_eq!(xaml_word_at(line, binding_at).unwrap().2, "OpenWebUrlCommand");
+        let attr = attribute_value_at(line, binding_at).unwrap();
+        assert_eq!(attr.0, "Command");
+        assert!(attr.1.starts_with("{Binding"));
+
+        let click_at = line.find("OnOpenClick").unwrap() + 2;
+        let click = attribute_value_at(line, click_at).unwrap();
+        assert_eq!(click.0, "Click");
+        assert_eq!(click.1, "OnOpenClick");
+        assert_eq!(xaml_word_at(line, click_at).unwrap().2, "OnOpenClick");
+
+        let type_word = xaml_word_at("x:DataType=\"vm:MainWindowViewModel\"", 20).unwrap();
+        assert_eq!(type_word.2, "MainWindowViewModel");
+    }
+
+    #[test]
+    fn scans_declarations_and_types_with_positions() {
+        let source = r#"using CommunityToolkit.Mvvm.ComponentModel;
+
+namespace Demo.ViewModels
+{
+    public partial class MainWindowViewModel : ViewModelBase
+    {
+        public string Greeting { get; } = "Hi";
+
+        [ObservableProperty]
+        private string? _url;
+
+        public void OpenWebUrl()
+        {
+        }
+    }
+}"#;
+        let symbols = scan_mvvm(source);
+        assert!(symbols.types.iter().any(|t| t.name == "MainWindowViewModel" && t.line == 4));
+        assert!(symbols.declarations.iter().any(|m| m.name == "Greeting" && m.line == 6));
+        assert!(symbols.declarations.iter().any(|m| m.name == "OpenWebUrl" && m.line == 11));
+        assert!(symbols.properties.iter().any(|m| m.name == "Url" && m.line == 9));
+    }
+
+    #[test]
+    fn finds_csharp_members_and_types() {
+        let source = r#"namespace Demo.Views;
+
+public partial class MainWindow : Window
+{
+    private void OnOpenClick()
+    {
+    }
+
+    public string Title { get; set; } = "";
+}"#;
+        let method = find_csharp_member(source, "/p/MainWindow.axaml.cs", "OnOpenClick", true).unwrap();
+        assert_eq!((method.range.start.line, method.range.start.character), (4, 17));
+        let property = find_csharp_member(source, "/p/MainWindow.axaml.cs", "Title", false).unwrap();
+        assert_eq!(property.range.start.line, 8);
+        let ty = find_csharp_type(source, "/p/MainWindow.axaml.cs", "MainWindow").unwrap();
+        assert_eq!((ty.range.start.line, ty.range.start.character), (2, 21));
+        assert!(find_csharp_member(source, "/p/MainWindow.axaml.cs", "Missing", true).is_none());
+        assert!(find_csharp_type(source, "/p/MainWindow.axaml.cs", "Missing").is_none());
+    }
+
+    #[test]
+    fn axaml_definition_jumps_to_viewmodel_and_code_behind() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install();
+        let vm = r#"using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+
+namespace Demo.ViewModels
+{
+    public partial class MainWindowViewModel : ViewModelBase
+    {
+        public string Title { get; set; } = "";
+
+        [ObservableProperty]
+        private string? _url;
+
+        [RelayCommand]
+        private void OpenWebUrl()
+        {
+        }
+    }
+}
+"#;
+        let code_behind = r#"using Avalonia.Controls;
+
+namespace Demo.Views
+{
+    public partial class MainWindow : Window
+    {
+        public MainWindow()
+        {
+            InitializeComponent();
+        }
+
+        private void OnOpenClick()
+        {
+        }
+    }
+}
+"#;
+        let axaml = r#"<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:Demo.ViewModels"
+        x:Class="Demo.Views.MainWindow"
+        x:DataType="vm:MainWindowViewModel">
+    <StackPanel>
+        <TextBox Text="{Binding url}" />
+        <Button Command="{Binding openweburlcommand}" Click="OnOpenClick" />
+    </StackPanel>
+</Window>
+"#;
+        host.add_file("/project/ViewModels/MainWindowViewModel.cs", vm);
+        host.add_file("/project/Views/MainWindow.axaml.cs", code_behind);
+        host.add_file("/project/Views/MainWindow.axaml", axaml);
+        let doc = EditorDocument {
+            path: "/project/Views/MainWindow.axaml".into(),
+            language: "axaml".into(),
+            version: 1,
+            text: axaml.into(),
+        };
+        let mut main = Main::default();
+
+        let pos_at = |needle: &str, extra: usize| {
+            let offset = axaml.find(needle).unwrap() + extra;
+            text::position(&axaml, offset)
+        };
+        let binding = main.definition(&doc, pos_at("openweburlcommand", 3));
+        assert_eq!(binding.len(), 1);
+        assert!(binding[0].path.ends_with("MainWindowViewModel.cs"));
+        assert_eq!(binding[0].range.start.line, 13);
+
+        let generated_prop = main.definition(&doc, pos_at("url}", 1));
+        assert_eq!(generated_prop[0].range.start.line, 10);
+
+        let handler = main.definition(&doc, pos_at("OnOpenClick", 3));
+        assert_eq!(handler.len(), 1);
+        assert!(handler[0].path.ends_with("MainWindow.axaml.cs"));
+        assert_eq!(handler[0].range.start.line, 11);
+
+        let ty = main.definition(&doc, pos_at("MainWindowViewModel", 4));
+        assert_eq!(ty.len(), 1);
+        assert!(ty[0].path.ends_with("MainWindowViewModel.cs"));
+        assert_eq!(ty[0].range.start.line, 5);
+
+        // Lower-case typed binding member still gets a case-correct filterText.
+        let typed = axaml.replace("{Binding url}", "{Binding url}");
+        let doc = EditorDocument {
+            path: doc.path.clone(),
+            language: "axaml".into(),
+            version: 2,
+            text: typed.clone(),
+        };
+        let at = text::position(&typed, typed.find("url}").unwrap() + 3);
+        let items = main.axaml_completion(&doc, at);
+        let item = items.iter().find(|i| i.label == "Url").expect("Url completion");
+        assert_eq!(item.filter_text.as_deref(), Some("url"));
+    }
+
+    #[test]
+    fn updates_project_settings_for_case_insensitive_completion() {
+        let fresh = with_case_insensitive_completion("").expect("fresh settings");
+        assert!(fresh.contains("[editor.completion]"), "{fresh}");
+        assert!(fresh.contains("matchCase = false"), "{fresh}");
+        assert_eq!(with_case_insensitive_completion(&fresh), None);
+
+        let existing = "[languages.python]\ninterpreter = \"python\"\n\n# keep me\n[editor.completion]\nsortAlphabetically = true\n";
+        let updated = with_case_insensitive_completion(existing).expect("update");
+        assert!(updated.contains("sortAlphabetically = true"), "{updated}");
+        assert!(updated.contains("matchCase = false"), "{updated}");
+        assert!(updated.contains("# keep me"), "{updated}");
+        assert!(updated.contains("interpreter = \"python\""), "{updated}");
+
+        let on = with_case_insensitive_completion("[editor.completion]\nmatchCase = true\n").unwrap();
+        assert!(on.contains("matchCase = false"), "{on}");
+        assert!(!on.contains("matchCase = true"), "{on}");
+    }
+
+    #[test]
+    fn metadata_definition_opens_generated_avalonia_stub() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install();
+        host.add_file(
+            "/project/Demo.csproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Avalonia" Version="12.2.2" /></ItemGroup></Project>"#,
+        );
+        let axaml = r#"<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <StackPanel>
+        <Button Command="{Binding SaveCommand}" Content="Save" />
+    </StackPanel>
+</Window>
+"#;
+        host.add_file("/project/MainWindow.axaml", axaml);
+        let doc = EditorDocument {
+            path: "/project/MainWindow.axaml".into(),
+            language: "axaml".into(),
+            version: 1,
+            text: axaml.into(),
+        };
+        let mut main = Main::default();
+        let at = |needle: &str, extra: usize| text::position(&axaml, axaml.find(needle).unwrap() + extra);
+
+        let class = main.definition(&doc, at("<Button", 2));
+        assert_eq!(class.len(), 1, "Button should resolve to metadata source");
+        let class_path = &class[0].path;
+        let stub = openidea_plugin::host::fs::read_file(class_path).expect("generated stub file");
+        assert!(stub.contains("public class Button : Avalonia.Controls.ContentControl"));
+        assert_eq!(class[0].range.start.line, stub.lines().position(|l| l.contains("class Button")).unwrap() as u32);
+
+        let command = main.definition(&doc, at("Command=", 3));
+        assert_eq!(command.len(), 1, "Command attribute should resolve on Button metadata");
+        assert_eq!(command[0].path, *class_path);
+        let stub = openidea_plugin::host::fs::read_file(&command[0].path).unwrap();
+        let line = stub.lines().nth(command[0].range.start.line as usize).unwrap();
+        assert!(line.contains("Command"), "{line}");
+        assert!(line.contains("ICommand"), "{line}");
+
+        let window = main.definition(&doc, at("<Window", 2));
+        assert_eq!(window.len(), 1, "Window type should resolve");
+        assert!(openidea_plugin::host::fs::read_file(&window[0].path).unwrap().contains("class Window"));
+
+        // Applying the project preference writes .openidea/settings.toml once.
+        let settings = apply_case_insensitive_completion(&host_project(&doc.path)).expect("settings update");
+        assert_eq!(settings, "/project/.openidea/settings.toml");
+        let written = host_project(&doc.path).read_file(&settings).unwrap();
+        assert!(written.contains("matchCase = false"), "{written}");
+    }
+
+    fn host_project(path: &str) -> openidea_plugin::Project {
+        // Test helper: obtain the mock project handle through a command-like lookup.
+        let project = openidea_plugin::host::project_of(path).expect("mock project");
+        project
+    }
+
+    #[test]
+    fn compares_paths_across_separator_styles_and_case() {
+        assert!(same_path(r"D:\src\App\Views\Main.axaml", "d:/src/app/views/main.axaml"));
+        assert!(!same_path("D:/src/App/Views/A.axaml", "D:/src/App/Views/B.axaml"));
+    }
+
+    #[test]
+    fn forwards_only_known_input_fields() {
+        let message = json!({
+            "op": "input",
+            "kind": "pointerDown",
+            "x": 12.5,
+            "y": 3.0,
+            "button": "left",
+            "modifiers": ["LeftMouseButton"],
+            "evil": "quit"
+        });
+        let forwarded: Value = serde_json::from_str(&forward_input_message(&message).unwrap()).unwrap();
+        assert_eq!(forwarded["op"], "input");
+        assert_eq!(forwarded["kind"], "pointerDown");
+        assert_eq!(forwarded["x"], 12.5);
+        assert_eq!(forwarded["button"], "left");
+        assert_eq!(forwarded["modifiers"][0], "LeftMouseButton");
+        assert!(forwarded.get("evil").is_none());
+        assert!(forward_input_message(&json!({ "op": "input" })).is_err());
+    }
+
+    #[test]
+    fn preview_layout_is_global_and_editor_only_closes_the_tab() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install();
+        host.set_project_root(Some("/project"));
+        let mut main = Main::default();
+        let inv = host.invocation();
+        let axaml = "/project/Views/MainWindow.axaml";
+
+        // Focusing an .axaml opens the preview web tab beside the editor by default.
+        main.handle_events(&[Event::EditorFocused(Some(axaml.into()))], &inv);
+        let tabs = host.web_tabs();
+        let tab = tabs.get(&(PREVIEW_TAB_ID.into(), PREVIEW_TAB_KEY.into())).expect("preview tab opened");
+        assert_eq!(tab.placement, TabPlacement::BesideRight);
+        assert!(!tab.focus);
+
+        // The Editor Only button in the preview toolbar closes the tab and remembers the choice.
+        main.handle(
+            PREVIEW_TAB_ID,
+            ViewEvent::from_tab_message(PREVIEW_TAB_KEY, r#"{"op":"layout","mode":"editor"}"#),
+            &inv,
+        )
+        .unwrap();
+        assert_eq!(main.preview_layout, PreviewLayout::EditorOnly);
+        assert!(host.web_tabs().is_empty());
+        assert!(host.closed_web_tabs().contains(&(PREVIEW_TAB_ID.into(), PREVIEW_TAB_KEY.into())));
+        assert_eq!(load_preview_layout(), PreviewLayout::EditorOnly);
+
+        // Focusing another .axaml in Editor Only does not reopen the tab.
+        main.handle_events(&[Event::EditorFocused(Some("/project/Views/LoginView.axaml".into()))], &inv);
+        assert!(host.web_tabs().is_empty());
+
+        // Layout choices are global: Preview Only moves the tab to the active group with focus.
+        main.apply_preview_layout(&inv, PreviewLayout::PreviewOnly);
+        let tabs = host.web_tabs();
+        let tab = tabs.get(&(PREVIEW_TAB_ID.into(), PREVIEW_TAB_KEY.into())).expect("preview tab reopened");
+        assert_eq!(tab.placement, TabPlacement::Active);
+        assert!(tab.focus);
+        assert_eq!(load_preview_layout(), PreviewLayout::PreviewOnly);
+    }
+
+    #[test]
+    fn preview_setting_off_closes_the_preview_tab_without_building() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install();
+        host.set_project_root(Some("/project"));
+        let mut main = Main::default();
+        let inv = host.invocation();
+        main.handle_events(&[Event::EditorFocused(Some("/project/MainWindow.axaml".into()))], &inv);
+        assert!(host.web_tabs().contains_key(&(PREVIEW_TAB_ID.into(), PREVIEW_TAB_KEY.into())));
+
+        host.set_setting("preview.enabled", "false");
+        main.handle(
+            PREVIEW_TAB_ID,
+            ViewEvent::from_tab_message(PREVIEW_TAB_KEY, r#"{"op":"poll"}"#),
+            &inv,
+        )
+        .unwrap();
+        assert!(host.web_tabs().is_empty());
+        assert!(main.sessions.is_empty());
+        assert!(main.preview_disabled);
+
+        main.run_command("preview", &inv, None).unwrap();
+        main.run_command("restart-preview", &inv, None).unwrap();
+        assert_eq!(host.opened_settings(), vec![None, None]);
+        assert!(main.sessions.is_empty());
+    }
+
+    #[test]
+    fn creates_paired_axaml_and_code_behind() {
+        let (axaml, cs) = paired_file_contents("UserControl", "LoginView", "My.App.Views");
+        assert!(axaml.contains("x:Class=\"My.App.Views.LoginView\""));
+        assert!(axaml.contains("<UserControl"));
+        assert!(cs.contains("namespace My.App.Views"));
+        assert!(cs.contains("public partial class LoginView : UserControl"));
+        assert!(cs.contains("InitializeComponent();"));
+
+        let (window_axaml, window_cs) = paired_file_contents("Window", "MainWindow", "My.App");
+        assert!(window_axaml.contains("<Window"));
+        assert!(window_axaml.contains("Width=\"800\" Height=\"450\""));
+        assert!(window_cs.contains("public partial class MainWindow : Window"));
     }
 }

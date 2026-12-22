@@ -26,6 +26,7 @@
     background: var(--bg); color: var(--fg);
     font-family: var(--font); font-size: 12px;
     overflow: hidden;
+    user-select: none; -webkit-user-select: none;
   }
   .toolbar {
     display: flex; align-items: center; gap: 6px;
@@ -51,28 +52,49 @@
   }
   button:hover { background: var(--bg-hover); }
   button:active { transform: translateY(1px); }
+  button:disabled { opacity: .45; cursor: default; pointer-events: none; }
   button.primary { border-color: var(--accent); color: var(--accent); }
+  .layout-switch { display: flex; flex: 0 0 auto; }
+  .layout-switch button { border-radius: 0; margin-left: -1px; padding: 3px 7px; }
+  .layout-switch button:first-child { border-radius: 4px 0 0 4px; margin-left: 0; }
+  .layout-switch button:last-child { border-radius: 0 4px 4px 0; }
+  .layout-switch button.active { background: var(--bg-hover); color: var(--accent); border-color: var(--accent); position: relative; z-index: 1; }
   .stage {
     position: relative; flex: 1 1 auto; min-height: 0;
-    display: flex; align-items: flex-start; justify-content: center;
-    overflow: auto; padding: 12px;
+    display: flex; overflow: auto; padding: 12px;
     background:
       linear-gradient(45deg, rgba(127,127,127,.07) 25%, transparent 25%, transparent 75%, rgba(127,127,127,.07) 75%) 0 0 / 16px 16px,
       linear-gradient(45deg, rgba(127,127,127,.07) 25%, transparent 25%, transparent 75%, rgba(127,127,127,.07) 75%) 8px 8px / 16px 16px;
+    outline: none;
   }
+  .frame-wrap {
+    display: none; margin: auto; flex: 0 0 auto; line-height: 0;
+    background: #fff; border: 0; border-radius: 2px;
+    box-shadow: 0 0 0 1px var(--border), 0 2px 10px rgba(0,0,0,.12);
+    position: relative;
+  }
+  .frame-wrap.visible { display: block; }
+  .frame-wrap:focus-within { box-shadow: 0 0 0 1px var(--accent), 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent), 0 2px 10px rgba(0,0,0,.12); }
   #frame {
-    display: none; max-width: 100%; height: auto;
-    background: #fff; border: 1px solid var(--border);
-    box-shadow: 0 2px 10px rgba(0,0,0,.12); border-radius: 2px;
+    display: block; width: 100%; height: 100%;
+    user-select: none; -webkit-user-select: none; -webkit-user-drag: none;
+    touch-action: none; cursor: default; background: #fff;
   }
-  #frame.actual { max-width: none; }
-  #frame.dim { opacity: .45; }
+  .frame-wrap.dim #frame { opacity: .45; }
   .empty {
     margin: auto; text-align: center; color: var(--fg-muted);
-    max-width: 300px; line-height: 1.6; padding: 16px;
+    max-width: 320px; line-height: 1.6; padding: 16px;
   }
   .empty strong { display: block; color: var(--fg); font-size: 13px; margin-bottom: 6px; }
   .empty code { font-family: var(--mono); background: var(--bg-elevated); padding: 1px 4px; border-radius: 3px; }
+  .disabled {
+    display: none; margin: auto; text-align: center; color: var(--fg-muted);
+    max-width: 380px; line-height: 1.65; padding: 20px;
+  }
+  .disabled strong { display: block; color: var(--fg); font-size: 14px; margin-bottom: 8px; }
+  .disabled p { margin: 0 0 8px; }
+  .disabled b { color: var(--fg); font-weight: 600; }
+  .disabled button { margin-top: 8px; }
   #error {
     display: none; position: absolute; left: 10px; right: 10px; bottom: 10px;
     max-height: 55%; overflow: auto;
@@ -84,6 +106,7 @@
   #error pre {
     margin: 0; white-space: pre-wrap; word-break: break-word;
     font-family: var(--mono); font-size: 11px; line-height: 1.45; color: var(--fg);
+    user-select: text; -webkit-user-select: text;
   }
   .spinner {
     display: none; width: 14px; height: 14px; flex: 0 0 auto;
@@ -92,6 +115,14 @@
   }
   .spinner.on { display: inline-block; }
   @keyframes spin { to { transform: rotate(360deg); } }
+  /* Invisible keyboard sink: receives text, IME composition and key events while
+     the preview has focus, so the Avalonia page behaves like the running app. */
+  #keysink {
+    position: fixed; left: 0; top: 0; width: 1px; height: 1px;
+    padding: 0; margin: 0; border: 0; outline: none; resize: none;
+    opacity: 0; overflow: hidden; white-space: pre; color: transparent;
+    background: transparent; pointer-events: none; z-index: 0;
+  }
 </style>
 </head>
 <body>
@@ -100,26 +131,45 @@
     <span class="spinner" id="spinner"></span>
     <span id="file" title=""></span>
     <span id="status">Starting…</span>
-    <button id="zoom" title="Toggle between fit-to-width and actual pixels">100%</button>
+    <div class="layout-switch" id="layoutSwitch" role="group" aria-label="Preview layout">
+      <button type="button" data-layout="editor" title="Editor Only — close the preview tab">Editor</button>
+      <button type="button" data-layout="split" title="Editor and Preview — preview beside the editor">Split</button>
+      <button type="button" data-layout="preview" title="Preview Only — show the preview in the editor group">Preview</button>
+    </div>
+    <button id="settings" title="Open the Avalonia preview settings">Settings</button>
+    <button id="zoom" title="Toggle between fit-to-window and actual size">100%</button>
     <button id="restart" class="primary" title="Rebuild the project and restart the previewer">Restart</button>
   </div>
   <div class="stage" id="stage">
-    <img id="frame" alt="Avalonia preview" />
+    <div class="frame-wrap" id="frameWrap">
+      <img id="frame" alt="Avalonia preview" draggable="false" />
+    </div>
     <div class="empty" id="empty">
-      <strong>No preview yet</strong>
-      Open an <code>.axaml</code> file in the editor. The preview updates as you type.
+      <strong id="empty-title">No preview yet</strong>
+      <span id="empty-text">Open an <code>.axaml</code> file in the editor. The preview updates as you type.</span>
+    </div>
+    <div class="disabled" id="disabled">
+      <strong>Preview is disabled</strong>
+      <p>Live preview is turned off, so no previewer runs and no preview errors appear. Other Avalonia features — completion, diagnostics, Go to Definition, new files and new projects — keep working.</p>
+      <p>Turn it back on in <b>Settings › Plugins › Avalonia UI</b> → <b>Enable live preview</b>.</p>
+      <button id="open-settings" class="primary">Open Preview Settings</button>
     </div>
     <div id="error">
       <div class="title" id="error-title">XAML error</div>
       <pre id="error-text"></pre>
     </div>
+    <textarea id="keysink" aria-label="Preview keyboard input" autocomplete="off" autocorrect="off"
+              autocapitalize="off" spellcheck="false" tabindex="-1"></textarea>
   </div>
 
 <script>
 (function () {
   var api = window.openidea;
   var frame = document.getElementById("frame");
+  var frameWrap = document.getElementById("frameWrap");
   var empty = document.getElementById("empty");
+  var emptyTitle = document.getElementById("empty-title");
+  var emptyText = document.getElementById("empty-text");
   var errorBox = document.getElementById("error");
   var errorText = document.getElementById("error-text");
   var errorTitle = document.getElementById("error-title");
@@ -128,11 +178,27 @@
   var dot = document.getElementById("dot");
   var spinner = document.getElementById("spinner");
   var zoomBtn = document.getElementById("zoom");
-  var actualSize = false;
+  var restartBtn = document.getElementById("restart");
+  var settingsBtn = document.getElementById("settings");
+  var openSettingsBtn = document.getElementById("open-settings");
+  var disabledBox = document.getElementById("disabled");
+  var sink = document.getElementById("keysink");
+  var stage = document.getElementById("stage");
+
+  var POLL_MS = 70;
   var pollTimer = null;
   var pollInFlight = false;
   var pollFallback = null;
-  var lastFrame = null;
+  var visible = true;
+  var actualSize = false;
+  var previewDisabled = false;
+  var layoutButtons = document.querySelectorAll("#layoutSwitch button");
+  var currentLayout = "split";
+
+  // Last rendered picture: the frame pixels are the viewport size in layout
+  // units (96 DPI), so pointer coordinates map through the CSS box size.
+  var frameW = 0;
+  var frameH = 0;
   var hasFrame = false;
 
   function send(obj) {
@@ -146,33 +212,43 @@
     spinner.className = "spinner" + (kind === "busy" ? " on" : "");
   }
 
+  function renderLayout(mode) {
+    if (mode !== "editor" && mode !== "split" && mode !== "preview") return;
+    currentLayout = mode;
+    for (var i = 0; i < layoutButtons.length; i++) {
+      var b = layoutButtons[i];
+      if (b.getAttribute("data-layout") === mode) b.classList.add("active");
+      else b.classList.remove("active");
+    }
+  }
+
   function schedulePoll(delay) {
     clearTimeout(pollTimer);
+    if (!visible) return;
     pollTimer = setTimeout(poll, delay);
   }
 
+  // While the preview is switched off the page stays mounted and polls slowly,
+  // so turning the setting back on resumes the preview without reopening it.
+  function pollInterval() {
+    return previewDisabled ? 500 : POLL_MS;
+  }
+
   function poll() {
-    if (pollInFlight) return;
+    if (pollInFlight || !visible) return;
     pollInFlight = true;
     send({ op: "poll" });
     clearTimeout(pollFallback);
     pollFallback = setTimeout(function () {
       // The plugin did not answer in time (busy building, or view just moved).
       pollInFlight = false;
-      schedulePoll(50);
+      schedulePoll(40);
     }, 1500);
-  }
-
-  function showFrame(data) {
-    lastFrame = data;
-    hasFrame = true;
-    frame.src = data;
-    frame.style.display = "block";
-    empty.style.display = "none";
   }
 
   function hideError() {
     errorBox.style.display = "none";
+    frameWrap.classList.remove("dim");
   }
 
   function showError(message, line, position) {
@@ -183,8 +259,355 @@
     errorTitle.textContent = "XAML error" + where;
     errorText.textContent = message || "Unknown error";
     errorBox.style.display = "block";
-    frame.classList.add("dim");
+    if (hasFrame) frameWrap.classList.add("dim");
+    else showPlaceholder("XAML error", "Fix the error above and keep typing.");
   }
+
+  function showPlaceholder(title, text) {
+    emptyTitle.textContent = title;
+    emptyText.innerHTML = text;
+    empty.style.display = "block";
+  }
+
+  function layoutFrame() {
+    if (!hasFrame || frameW <= 0 || frameH <= 0) return;
+    var pad = 24;
+    var availW = Math.max(40, stage.clientWidth - pad);
+    var availH = Math.max(40, stage.clientHeight - pad);
+    var scale = 1;
+    if (!actualSize) scale = Math.min(1, availW / frameW, availH / frameH);
+    var w = Math.max(1, Math.round(frameW * scale * 100) / 100);
+    var h = Math.max(1, Math.round(frameH * scale * 100) / 100);
+    frameWrap.style.width = w + "px";
+    frameWrap.style.height = h + "px";
+  }
+
+  function showFrame(data, width, height) {
+    if (typeof width === "number" && width > 0) frameW = width;
+    if (typeof height === "number" && height > 0) frameH = height;
+    if (data) frame.src = data;
+    hasFrame = true;
+    frameWrap.classList.add("visible");
+    empty.style.display = "none";
+    layoutFrame();
+  }
+
+  function clearFrame(title, text) {
+    hasFrame = false;
+    frame.removeAttribute("src");
+    frameWrap.classList.remove("visible");
+    hideError();
+    showPlaceholder(title || "Rendering…", text || "Loading the page…");
+  }
+
+  function setDisabled(value) {
+    previewDisabled = value;
+    disabledBox.style.display = value ? "block" : "none";
+    restartBtn.disabled = value;
+    zoomBtn.disabled = value;
+    if (value) {
+      hasFrame = false;
+      frame.removeAttribute("src");
+      frameWrap.classList.remove("visible");
+      frameWrap.classList.remove("dim");
+      empty.style.display = "none";
+      errorBox.style.display = "none";
+      setStatus("Preview disabled", "");
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Pointer, wheel and keyboard forwarding
+  // ---------------------------------------------------------------------
+
+  function modList(e, extraButton) {
+    var list = [];
+    if (e.ctrlKey) list.push("Control");
+    if (e.altKey) list.push("Alt");
+    if (e.shiftKey) list.push("Shift");
+    if (e.metaKey) list.push("Windows");
+    var buttons = e.buttons || 0;
+    if (extraButton === "left") buttons |= 1;
+    if (extraButton === "right") buttons |= 2;
+    if (extraButton === "middle") buttons |= 4;
+    if (buttons & 1) list.push("LeftMouseButton");
+    if (buttons & 2) list.push("RightMouseButton");
+    if (buttons & 4) list.push("MiddleMouseButton");
+    return list;
+  }
+
+  function buttonName(button) {
+    if (button === 0) return "left";
+    if (button === 1) return "middle";
+    if (button === 2) return "right";
+    return "none";
+  }
+
+  function pointFromEvent(e) {
+    var rect = frame.getBoundingClientRect();
+    if (!rect.width || !rect.height || frameW <= 0 || frameH <= 0) return null;
+    return {
+      x: (e.clientX - rect.left) * (frameW / rect.width),
+      y: (e.clientY - rect.top) * (frameH / rect.height)
+    };
+  }
+
+  function sendPointer(kind, e, extraButton) {
+    var p = pointFromEvent(e);
+    if (!p) return;
+    var msg = { op: "input", kind: kind, x: p.x, y: p.y, modifiers: modList(e, extraButton) };
+    if (kind === "pointerDown" || kind === "pointerUp") msg.button = extraButton || buttonName(e.button);
+    send(msg);
+  }
+
+  var moveState = null;
+  var moveRaf = 0;
+
+  function flushMove() {
+    moveRaf = 0;
+    if (!moveState) return;
+    var msg = moveState;
+    moveState = null;
+    send(msg);
+  }
+
+  function queueMove(e) {
+    var p = pointFromEvent(e);
+    if (!p) return;
+    moveState = { op: "input", kind: "pointerMove", x: p.x, y: p.y, modifiers: modList(e) };
+    if (!moveRaf) moveRaf = requestAnimationFrame(flushMove);
+  }
+
+  var dragging = false;
+  var activePointer = null;
+
+  frame.addEventListener("pointerdown", function (e) {
+    if (!hasFrame) return;
+    e.preventDefault();
+    focusSink(e.clientX, e.clientY);
+    flushMove();
+    sendPointer("pointerDown", e, buttonName(e.button));
+    dragging = true;
+    activePointer = e.pointerId;
+    try { frame.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+  });
+
+  frame.addEventListener("pointermove", function (e) {
+    if (!hasFrame) return;
+    queueMove(e);
+  });
+
+  function endPointer(e) {
+    if (!hasFrame) return;
+    flushMove();
+    if (dragging) {
+      sendPointer("pointerUp", e, buttonName(e.button));
+      dragging = false;
+    }
+    if (activePointer === e.pointerId) {
+      try { frame.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      activePointer = null;
+    }
+  }
+
+  frame.addEventListener("pointerup", endPointer);
+  frame.addEventListener("pointercancel", endPointer);
+  frame.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+
+  frame.addEventListener("wheel", function (e) {
+    if (!hasFrame) return;
+    if (e.ctrlKey) return; // leave Ctrl+wheel (font zoom) to the workbench
+    e.preventDefault();
+    var p = pointFromEvent(e);
+    if (!p) return;
+    var mode = e.deltaMode === 1 ? 1 / 3 : (e.deltaMode === 2 ? 1 / 100 : 1 / 100);
+    send({
+      op: "input",
+      kind: "wheel",
+      x: p.x,
+      y: p.y,
+      dx: -e.deltaX * mode,
+      dy: -e.deltaY * mode,
+      modifiers: modList(e)
+    });
+  }, { passive: false });
+
+  function focusSink(clientX, clientY) {
+    sink.style.left = Math.max(0, Math.round(clientX)) + "px";
+    sink.style.top = Math.max(0, Math.round(clientY)) + "px";
+    try { sink.focus({ preventScroll: true }); } catch (err) { sink.focus(); }
+  }
+
+  var SPECIAL_KEYS = {
+    "Enter": "Enter",
+    "Escape": "Escape",
+    "Backspace": "Back",
+    "Tab": "Tab",
+    "Delete": "Delete",
+    "Insert": "Insert",
+    "Home": "Home",
+    "End": "End",
+    "PageUp": "PageUp",
+    "PageDown": "PageDown",
+    "ArrowLeft": "Left",
+    "ArrowUp": "Up",
+    "ArrowRight": "Right",
+    "ArrowDown": "Down",
+    " ": "Space",
+    "CapsLock": "CapsLock",
+    "PrintScreen": "PrintScreen",
+    "ScrollLock": "ScrollLock",
+    "Pause": "Pause",
+    "ContextMenu": "Apps",
+    "NumLock": "NumLock",
+    "Dead": "None",
+    "Process": "None",
+    "Unidentified": "None"
+  };
+
+  var CODE_KEYS = {
+    "Backquote": "OemTilde",
+    "Minus": "OemMinus",
+    "Equal": "OemPlus",
+    "BracketLeft": "OemOpenBrackets",
+    "BracketRight": "OemCloseBrackets",
+    "Backslash": "OemPipe",
+    "Semicolon": "OemSemicolon",
+    "Quote": "OemQuotes",
+    "Comma": "OemComma",
+    "Period": "OemPeriod",
+    "Slash": "OemQuestion",
+    "IntlBackslash": "Oem102",
+    "NumpadDecimal": "Decimal",
+    "NumpadAdd": "Add",
+    "NumpadSubtract": "Subtract",
+    "NumpadMultiply": "Multiply",
+    "NumpadDivide": "Divide"
+  };
+
+  var PHYSICAL_NAMES = {
+    "NumpadAdd": "NumPadAdd",
+    "NumpadSubtract": "NumPadSubtract",
+    "NumpadMultiply": "NumPadMultiply",
+    "NumpadDivide": "NumPadDivide",
+    "NumpadDecimal": "NumPadDecimal",
+    "NumpadEnter": "NumPadEnter",
+    "NumpadEqual": "NumPadEqual",
+    "NumpadComma": "NumPadComma",
+    "OSLeft": "MetaLeft",
+    "OSRight": "MetaRight"
+  };
+
+  function physicalFromEvent(e) {
+    var code = e.code || "";
+    if (/^Key[A-Z]$/.test(code)) return code.charAt(3);
+    if (/^Numpad[0-9]$/.test(code)) return "NumPad" + code.charAt(6);
+    if (PHYSICAL_NAMES[code]) return PHYSICAL_NAMES[code];
+    return code || "None";
+  }
+
+  function keyFromEvent(e) {
+    var k = e.key;
+    if (k.length === 1) {
+      var c = k.charCodeAt(0);
+      if (c >= 97 && c <= 122) return k.toUpperCase();
+      if (c >= 65 && c <= 90) return k;
+      if (c >= 48 && c <= 57) return "D" + k;
+      if (SPECIAL_KEYS[k]) return SPECIAL_KEYS[k];
+      if (CODE_KEYS[e.code]) return CODE_KEYS[e.code];
+      if (/^Digit[0-9]$/.test(e.code || "")) return "D" + e.code.charAt(5);
+      if (/^Key[A-Z]$/.test(e.code || "")) return e.code.charAt(3);
+      return "None";
+    }
+    if (/^F([1-9]|1[0-9]|2[0-4])$/.test(k)) return k;
+    if (SPECIAL_KEYS[k]) return SPECIAL_KEYS[k];
+    if (/^Numpad[0-9]$/.test(e.code || "")) return "NumPad" + e.code.charAt(6);
+    return "None";
+  }
+
+  var held = {};
+  var composing = false;
+  var ignoreInputUntil = 0;
+
+  function sendKey(kind, e) {
+    var key = keyFromEvent(e);
+    if (key === "None" && !SPECIAL_KEYS[e.key] && e.key.length !== 1) return null;
+    var symbol = e.key.length === 1 ? e.key : null;
+    send({
+      op: "input",
+      kind: kind,
+      key: key,
+      physicalKey: physicalFromEvent(e),
+      keySymbol: symbol,
+      modifiers: modList(e)
+    });
+    return key;
+  }
+
+  function sendText(text, e) {
+    if (!text) return;
+    send({ op: "input", kind: "text", text: text, modifiers: e ? modList(e) : [] });
+  }
+
+  sink.addEventListener("keydown", function (e) {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.ctrlKey || e.altKey || e.metaKey) return; // workbench shortcuts
+    var printable = e.key.length === 1;
+    var isFunction = /^F([1-9]|1[0-9]|2[0-4])$/.test(e.key);
+    if (!printable && !isFunction && !SPECIAL_KEYS[e.key]) return;
+    var sent = sendKey("keyDown", e);
+    if (sent === null) return;
+    if (!printable) {
+      e.preventDefault();
+    }
+    // Printable keys are left to the hidden textarea; its `input` event
+    // carries the actual text (including dead keys and IME composition).
+    held[e.code || sent] = true;
+  });
+
+  sink.addEventListener("keyup", function (e) {
+    var id = e.code || keyFromEvent(e);
+    if (!held[id]) return;
+    delete held[id];
+    sendKey("keyUp", e);
+  });
+
+  sink.addEventListener("input", function (e) {
+    if (composing || e.isComposing) return;
+    if (performance.now() < ignoreInputUntil) { sink.value = ""; return; }
+    var data = e.data;
+    if (!data) {
+      data = sink.value;
+      if (data) sink.value = "";
+    }
+    if (data) sendText(data, e);
+  });
+
+  sink.addEventListener("compositionstart", function () { composing = true; });
+  sink.addEventListener("compositionend", function (e) {
+    composing = false;
+    ignoreInputUntil = performance.now() + 60;
+    if (e.data) sendText(e.data, e);
+    sink.value = "";
+  });
+
+  function releaseHeldKeys() {
+    var ids = Object.keys(held);
+    for (var i = 0; i < ids.length; i++) {
+      var code = ids[i];
+      var key = "None";
+      if (/^Key[A-Z]$/.test(code)) key = code.charAt(3);
+      else if (/^Digit[0-9]$/.test(code)) key = "D" + code.charAt(5);
+      send({ op: "input", kind: "keyUp", key: key, physicalKey: code, modifiers: [] });
+    }
+    held = {};
+  }
+
+  sink.addEventListener("blur", releaseHeldKeys);
+
+  // ---------------------------------------------------------------------
+  // Plugin messages
+  // ---------------------------------------------------------------------
 
   api.onMessage(function (text) {
     var msg;
@@ -194,24 +617,37 @@
         fileEl.textContent = msg.name || "";
         fileEl.title = msg.path || "";
         break;
+      case "layout":
+        renderLayout(msg.mode);
+        break;
+      case "disabled":
+        setDisabled(true);
+        break;
+      case "clear":
+        setDisabled(false);
+        clearFrame("Rendering…", "Loading " + (msg.name || "the page") + "…");
+        setStatus("Rendering…", "busy");
+        break;
       case "pong":
         pollInFlight = false;
         clearTimeout(pollFallback);
-        schedulePoll(220);
+        schedulePoll(pollInterval());
         break;
       case "frame":
-        showFrame(msg.data);
+        setDisabled(false);
+        showFrame(msg.data, msg.width, msg.height);
         hideError();
-        frame.classList.remove("dim");
-        setStatus("Live · " + (msg.width || "?") + "×" + (msg.height || "?"), "ok");
+        setStatus("Live · " + (msg.width || "?") + "×" + (msg.height || "?") + " · click to interact",
+          "ok");
         break;
       case "ok":
+        setDisabled(false);
         hideError();
-        frame.classList.remove("dim");
-        setStatus("Rendered", "ok");
+        if (hasFrame) setStatus("Live · " + frameW + "×" + frameH + " · click to interact", "ok");
+        else setStatus("Rendered", "ok");
         break;
       case "status":
-        setStatus(msg.text, /start|build|restart|install/i.test(msg.text) ? "busy" : "");
+        setStatus(msg.text, /start|build|restart|install|switch|render/i.test(msg.text) ? "busy" : "");
         break;
       case "error":
         showError(msg.message, msg.line, msg.position);
@@ -227,25 +663,77 @@
 
   zoomBtn.addEventListener("click", function () {
     actualSize = !actualSize;
-    frame.classList.toggle("actual", actualSize);
     zoomBtn.textContent = actualSize ? "Fit" : "100%";
+    zoomBtn.title = actualSize ? "Fit the page to the preview pane" : "Show the page at actual size";
+    layoutFrame();
   });
 
-  document.getElementById("restart").addEventListener("click", function () {
+  for (var li = 0; li < layoutButtons.length; li++) {
+    layoutButtons[li].addEventListener("click", function () {
+      var mode = this.getAttribute("data-layout");
+      if (!mode) return;
+      renderLayout(mode);
+      send({ op: "layout", mode: mode });
+    });
+  }
+  renderLayout(currentLayout);
+
+  function openSettings() {
+    send({ op: "open-settings" });
+  }
+  settingsBtn.addEventListener("click", openSettings);
+  openSettingsBtn.addEventListener("click", openSettings);
+
+  restartBtn.addEventListener("click", function () {
+    if (previewDisabled) return;
     hideError();
     setStatus("Restarting previewer…", "busy");
     send({ op: "restart" });
     pollInFlight = false;
+    clearTimeout(pollFallback);
+    if (visible) {
+      pollFallback = setTimeout(function () { pollInFlight = false; schedulePoll(200); }, 1500);
+    }
     schedulePoll(400);
   });
 
-  frame.addEventListener("load", function () {
-    if (!hasFrame && lastFrame) showFrame(lastFrame);
-  });
+  if (window.ResizeObserver) {
+    new ResizeObserver(layoutFrame).observe(stage);
+  }
+  window.addEventListener("resize", layoutFrame);
+
+  // Background tabs keep their DOM alive but must not poll the plugin: only
+  // the visible preview drives the previewer. Becoming visible asks for the
+  // current file and frame at once so switching tabs renders immediately.
+  function setVisible(value) {
+    if (value === visible) return;
+    visible = value;
+    if (visible) {
+      pollInFlight = false;
+      clearTimeout(pollFallback);
+      send({ op: "hello" });
+      pollFallback = setTimeout(function () {
+        pollInFlight = false;
+        schedulePoll(40);
+      }, 1500);
+    } else {
+      clearTimeout(pollTimer);
+      clearTimeout(pollFallback);
+      releaseHeldKeys();
+    }
+  }
+  if (window.IntersectionObserver) {
+    var observer = new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i++) {
+        setVisible(entries[i].isIntersecting && entries[i].intersectionRatio > 0);
+      }
+    }, { threshold: 0 });
+    observer.observe(document.documentElement);
+  }
 
   // Initial handshake: the plugin replies with the latest frame, if any.
   send({ op: "hello" });
-  schedulePoll(300);
+  schedulePoll(200);
 })();
 </script>
 </body>

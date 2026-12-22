@@ -1,0 +1,42 @@
+{
+  "runtimeTarget": {
+    "name": ".NETCoreApp,Version=v10.0",
+    "signature": ""
+  },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v10.0": {
+      "AvaloniaDecompiler/1.0.0": {
+        "dependencies": {
+          "ICSharpCode.Decompiler": "10.0.1.8346"
+        },
+        "runtime": {
+          "AvaloniaDecompiler.dll": {}
+        }
+      },
+      "ICSharpCode.Decompiler/10.0.1.8346": {
+        "runtime": {
+          "lib/netstandard2.0/ICSharpCode.Decompiler.dll": {
+            "assemblyVersion": "10.0.1.8346",
+            "fileVersion": "10.0.1.8346",
+            "localPath": "ICSharpCode.Decompiler.dll"
+          }
+        }
+      }
+    }
+  },
+  "libraries": {
+    "AvaloniaDecompiler/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    },
+    "ICSharpCode.Decompiler/10.0.1.8346": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-9fgDEzAaK/eFWJu2QMvBf2WzkQh5KKKOL5h+e9l1aTlkAJyODrZdhqQyZIL2rzD/rwl8nzxYZ0HUn8792R7Uvw==",
+      "path": "icsharpcode.decompiler/10.0.1.8346",
+      "hashPath": "icsharpcode.decompiler.10.0.1.8346.nupkg.sha512"
+    }
+  }
+}

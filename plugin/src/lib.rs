@@ -53,6 +53,29 @@ const BRIDGE_FILES: [(&str, &[u8]); 4] = [
     ("AvaloniaPreviewBridge.deps.json", include_bytes!("../bridge-bin/AvaloniaPreviewBridge.deps.json")),
 ];
 
+/// The ICSharpCode.Decompiler-based helper used for "Go to Decompiled Source".
+/// Extracted to the plugin's private directory on activation; run with `dotnet`.
+const DECOMPILER_FILES: [(&str, &[u8]); 4] = [
+    ("AvaloniaDecompiler.dll", include_bytes!("../decompiler-bin/AvaloniaDecompiler.dll")),
+    ("ICSharpCode.Decompiler.dll", include_bytes!("../decompiler-bin/ICSharpCode.Decompiler.dll")),
+    (
+        "AvaloniaDecompiler.runtimeconfig.json",
+        include_bytes!("../decompiler-bin/AvaloniaDecompiler.runtimeconfig.json"),
+    ),
+    ("AvaloniaDecompiler.deps.json", include_bytes!("../decompiler-bin/AvaloniaDecompiler.deps.json")),
+];
+
+/// Timer event that runs queued background decompilations and auto-opens the result.
+const DECOMPILE_TIMER: &str = "decompile-poll";
+
+#[derive(Clone)]
+struct DecompileRequest {
+    type_full: String,
+    type_short: String,
+    member: Option<String>,
+    doc_path: String,
+}
+
 #[derive(Clone)]
 struct BuildInfo {
     target_path: String,
@@ -238,6 +261,12 @@ struct Main {
     /// True after `preview.enabled` was observed as off: the previewer processes
     /// have been stopped and nothing runs until the setting is turned back on.
     preview_disabled: bool,
+    /// Types waiting for background decompilation (see `DECOMPILE_TIMER`).
+    pending_decompiles: Vec<DecompileRequest>,
+    /// Whether the repeating decompile poll timer is currently armed.
+    decompile_timer_active: bool,
+    /// csproj path -> directory of its built assemblies (cached for decompilation).
+    decompile_dirs: HashMap<String, String>,
 }
 
 impl Default for Main {
@@ -252,6 +281,9 @@ impl Default for Main {
             mvvm: MvvmIndex::default(),
             metadata: None,
             preview_disabled: false,
+            pending_decompiles: Vec::new(),
+            decompile_timer_active: false,
+            decompile_dirs: HashMap::new(),
         }
     }
 }
@@ -1246,16 +1278,134 @@ fn bridge_dir() -> Result<String, Error> {
     host::fs::plugin_dir()
 }
 
-fn ensure_bridge(dir: &str) -> Result<(), Error> {
-    for (name, bytes) in BRIDGE_FILES {
+fn ensure_tool_files(dir: &str, files: &[(&str, &[u8])], what: &str) -> Result<(), Error> {
+    for (name, bytes) in files {
         let path = join(dir, name);
-        let up_to_date = host::fs::read_bytes(&path).map(|b| b.as_slice() == bytes).unwrap_or(false);
+        let up_to_date = host::fs::read_bytes(&path).map(|b| b.as_slice() == *bytes).unwrap_or(false);
         if !up_to_date {
             host::fs::write_bytes(&path, bytes)
-                .map_err(|e| Error::Failed(format!("Cannot write the embedded bridge file {path}: {e}")))?;
+                .map_err(|e| Error::Failed(format!("Cannot write the embedded {what} file {path}: {e}")))?;
         }
     }
     Ok(())
+}
+
+fn ensure_bridge(dir: &str) -> Result<(), Error> {
+    ensure_tool_files(dir, &BRIDGE_FILES, "bridge")
+}
+
+fn ensure_decompiler(dir: &str) -> Result<(), Error> {
+    ensure_tool_files(dir, &DECOMPILER_FILES, "decompiler")
+}
+
+fn decompiled_file_path(type_full: &str) -> Option<String> {
+    let dir = host::fs::plugin_dir().ok()?;
+    let safe: String = type_full
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .collect();
+    Some(join(&dir, &format!("AvaloniaDecompiled-{safe}.cs")))
+}
+
+fn find_ident_token_ci(line: &str, token: &str) -> Option<usize> {
+    if token.is_empty() {
+        return None;
+    }
+    let hay = line.to_ascii_lowercase();
+    let needle = token.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(rel) = hay[from..].find(&needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let before_ok = line[..start].chars().next_back().is_none_or(|c| !is_ident(c));
+        let after_ok = line[end..].chars().next().is_none_or(|c| !is_ident(c));
+        if before_ok && after_ok {
+            return Some(start);
+        }
+        from = end;
+    }
+    None
+}
+
+fn utf16_col(line: &str, byte_index: usize) -> u32 {
+    line[..byte_index].chars().map(|c| c.len_utf16() as u32).sum()
+}
+
+fn find_type_decl_line(lines: &[&str], short_name: &str) -> Option<(u32, u32)> {
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || trimmed.starts_with('[') || trimmed.starts_with('#') {
+            continue;
+        }
+        for keyword in [" class ", " struct ", " interface ", " enum ", " record "] {
+            let Some(kw_at) = line.find(keyword) else { continue };
+            let Some(pos) = find_ident_token_ci(line, short_name) else { continue };
+            if pos > kw_at {
+                return Some((idx as u32, utf16_col(line, pos)));
+            }
+        }
+    }
+    None
+}
+
+fn find_member_decl_line(lines: &[&str], member: &str) -> Option<(u32, u32)> {
+    let mut best: Option<(i32, u32, u32)> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || trimmed.starts_with('[') || trimmed.starts_with("using ")
+            || trimmed.starts_with("namespace ")
+        {
+            continue;
+        }
+        let Some(pos) = find_ident_token_ci(line, member) else { continue };
+        let mut score = 0;
+        if line.contains("public ") || line.contains("protected ") || line.contains("internal ") || line.contains("private ") {
+            score += 3;
+        }
+        if line[..pos].chars().next_back().is_some_and(char::is_whitespace) {
+            score += 2;
+        }
+        let after = &line[pos + member.len()..];
+        if after.starts_with(' ') || after.starts_with('(') || after.starts_with('{') || after.starts_with("=>")
+            || after.starts_with(';') || after.starts_with('<') || after.starts_with(':')
+        {
+            score += 2;
+        }
+        if line.contains("return ") || line.trim_start().starts_with("if ") || line.contains("new ") {
+            score -= 3;
+        }
+        let col = utf16_col(line, pos);
+        if best.is_none_or(|(best_score, _, _)| score > best_score) {
+            best = Some((score, idx as u32, col));
+        }
+    }
+    best.map(|(_, line, col)| (line, col))
+}
+
+fn decompiled_location(type_full: &str, type_short: &str, member: Option<&str>) -> Option<Location> {
+    if type_full.contains('+') || type_full.contains('/') {
+        return None;
+    }
+    let path = decompiled_file_path(type_full)?;
+    let text = host::fs::read_file(&path).ok()?;
+    let lines: Vec<&str> = text.lines().collect();
+    let (type_line, type_col) = find_type_decl_line(&lines, type_short)?;
+    let (line, col, width) = match member.and_then(|name| find_member_decl_line(&lines, name).map(|p| (p, name))) {
+        Some(((line, col), name)) => (line, col, utf16_len(name)),
+        None => (type_line, type_col, utf16_len(type_short)),
+    };
+    Some(Location {
+        path,
+        range: Range::new(Position::new(line, col), Position::new(line, col + width)),
+    })
+}
+
+fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&format!("</{tag}>"))? + start;
+    let value = xml[start..end].trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 /// Picks the .csproj whose directory is the closest ancestor of the XAML file.
@@ -1657,6 +1807,7 @@ impl Main {
             let state = self.touch_window(&key, project);
             state.active_xaml = Some(path.to_string());
         }
+        self.arm_decompile_timer();
         if !preview_enabled() {
             publish_preview_context(false);
             self.enter_preview_disabled();
@@ -1943,6 +2094,9 @@ impl Main {
                 } else {
                     set_status("Open an .axaml file to preview it.");
                 }
+                if !self.pending_decompiles.is_empty() {
+                    self.process_pending_decompiles(ctx);
+                }
                 post_page(json!({ "op": "pong" }));
             }
             "poll" => {
@@ -1951,6 +2105,9 @@ impl Main {
                     self.poll_preview(ctx, &key, &project, &path);
                 } else {
                     set_status("Open an .axaml file to preview it.");
+                }
+                if !self.pending_decompiles.is_empty() {
+                    self.process_pending_decompiles(ctx);
                 }
                 post_page(json!({ "op": "pong" }));
             }
@@ -2810,8 +2967,172 @@ impl Main {
         None
     }
 
-    fn metadata_type_location(&mut self, name: &str) -> Option<Location> {
+    /// Directory holding the project's built assemblies (where Avalonia and
+    /// third-party reference DLLs live), used by the background decompiler.
+    fn resolve_assemblies_dir(&mut self, project: &Project, doc_path: &str) -> Option<String> {
+        let csproj = find_csproj(project, doc_path).ok()?;
+        if let Some(dir) = self.decompile_dirs.get(&csproj) {
+            return Some(dir.clone());
+        }
+        let mut candidate = self
+            .builds
+            .get(&csproj)
+            .map(|info| parent_dir(&info.target_path).to_string())
+            .filter(|dir| !dir.is_empty());
+        if candidate.is_none() {
+            let text = project.read_file(&csproj).ok().unwrap_or_default();
+            let project_dir = parent_dir(&csproj);
+            let mut tfms: Vec<String> = Vec::new();
+            if let Some(value) = xml_tag_text(&text, "TargetFrameworks").or_else(|| xml_tag_text(&text, "TargetFramework")) {
+                tfms.extend(value.split(';').map(str::trim).filter(|v| !v.is_empty()).map(str::to_string));
+            }
+            for tfm in &tfms {
+                for config in ["Debug", "Release"] {
+                    let dir = join(project_dir, &format!("bin/{config}/{tfm}"));
+                    if project.exists(&join(&dir, "Avalonia.Controls.dll")).unwrap_or(false) {
+                        candidate = Some(dir);
+                        break;
+                    }
+                }
+                if candidate.is_some() {
+                    break;
+                }
+            }
+            if candidate.is_none() {
+                for config in ["Debug", "Release"] {
+                    let dir = join(project_dir, &format!("bin/{config}"));
+                    if project.exists(&join(&dir, "Avalonia.Controls.dll")).unwrap_or(false) {
+                        candidate = Some(dir);
+                        break;
+                    }
+                }
+            }
+        }
+        let dir = candidate?;
+        self.decompile_dirs.insert(csproj, dir.clone());
+        Some(dir)
+    }
+
+    fn enqueue_decompile(&mut self, ty: &MetadataType, member: Option<String>, doc_path: &str) {
+        if ty.n.contains('+') || ty.n.contains('/') {
+            return;
+        }
+        if let Some(existing) = self.pending_decompiles.iter_mut().find(|request| request.type_full == ty.n) {
+            if existing.member.is_none() && member.is_some() {
+                existing.member = member;
+            }
+            return;
+        }
+        if self.pending_decompiles.len() >= 32 {
+            return;
+        }
+        self.pending_decompiles.push(DecompileRequest {
+            type_full: ty.n.clone(),
+            type_short: ty.s.clone(),
+            member,
+            doc_path: doc_path.to_string(),
+        });
+        if !self.decompile_timer_active && host::schedule(DECOMPILE_TIMER, 250).is_ok() {
+            self.decompile_timer_active = true;
+        }
+    }
+
+    fn arm_decompile_timer(&mut self) {
+        if !self.decompile_timer_active && host::schedule(DECOMPILE_TIMER, 300).is_ok() {
+            self.decompile_timer_active = true;
+        }
+    }
+
+    /// Runs one queued decompilation and opens its result at the requested
+    /// symbol. Called from a Timer event or a windowed preview poll.
+    fn process_pending_decompiles(&mut self, ctx: &Invocation) {
+        let Some(request) = self.pending_decompiles.first().cloned() else { return };
+        let Some(project) = ctx.project().or_else(|| host::project_of(&request.doc_path)) else {
+            self.pending_decompiles.remove(0);
+            return;
+        };
+        let Some(assemblies_dir) = self.resolve_assemblies_dir(&project, &request.doc_path) else {
+            host::log(
+                LogLevel::Debug,
+                &format!("decompile {}: no built assemblies found for {}", request.type_full, request.doc_path),
+            );
+            self.pending_decompiles.remove(0);
+            return;
+        };
+        let Ok(plugin_dir) = host::fs::plugin_dir() else {
+            self.pending_decompiles.remove(0);
+            return;
+        };
+        if let Err(e) = ensure_decompiler(&plugin_dir) {
+            host::log(LogLevel::Debug, &format!("decompile cannot extract helper: {e}"));
+            self.pending_decompiles.remove(0);
+            return;
+        }
+        let Some(out_path) = decompiled_file_path(&request.type_full) else {
+            self.pending_decompiles.remove(0);
+            return;
+        };
+        let helper = join(&plugin_dir, "AvaloniaDecompiler.dll");
+        host::log(
+            LogLevel::Debug,
+            &format!("decompiling {} from {}", request.type_full, assemblies_dir),
+        );
+        let cmd = Command::new("dotnet").args([
+            helper.as_str(),
+            "--assemblies",
+            assemblies_dir.as_str(),
+            "--type",
+            request.type_full.as_str(),
+            "--out",
+            out_path.as_str(),
+        ]);
+        let result = host::run_command(&cmd, Some(&project), None);
+        self.pending_decompiles.remove(0);
+        match result {
+            Ok(output) if output.status == Some(0) => {
+                if let Some(location) = decompiled_location(&request.type_full, &request.type_short, request.member.as_deref()) {
+                    let _ = host::open_location(&location.path, location.range.start.line, location.range.start.character);
+                    host::log(
+                        LogLevel::Debug,
+                        &format!("decompiled {} -> {}:{}", request.type_full, location.path, location.range.start.line + 1),
+                    );
+                }
+            }
+            Ok(output) => host::log(
+                LogLevel::Debug,
+                &format!(
+                    "decompile {} failed (exit {:?}): {}",
+                    request.type_full,
+                    output.status,
+                    tail(&format!("{}{}", output.stdout, output.stderr), 600)
+                ),
+            ),
+            Err(e) => host::log(LogLevel::Debug, &format!("decompile {} failed: {e}", request.type_full)),
+        }
+    }
+
+    fn on_decompile_timer(&mut self, ctx: &Invocation) {
+        self.process_pending_decompiles(ctx);
+        let pending = !self.pending_decompiles.is_empty();
+        let active = active_axaml_from_editors().is_some();
+        if pending || active {
+            let delay = if pending { 250 } else { 750 };
+            if host::schedule(DECOMPILE_TIMER, delay).is_ok() {
+                self.decompile_timer_active = true;
+            } else {
+                self.decompile_timer_active = false;
+            }
+        } else {
+            self.decompile_timer_active = false;
+        }
+    }
+
+    fn metadata_type_location(&mut self, name: &str, doc_path: &str) -> Option<Location> {
         let ty = self.metadata_type_by_name(name)?;
+        if let Some(location) = decompiled_location(&ty.n, &ty.s, None) {
+            return Some(location);
+        }
+        self.enqueue_decompile(&ty, None, doc_path);
         let path = write_metadata_stub(&ty)?;
         let (_, _, class_line, class_col) = render_metadata_stub(&ty);
         Some(Location {
@@ -2823,8 +3144,12 @@ impl Main {
         })
     }
 
-    fn metadata_member_location(&mut self, owner: &str, member: &str) -> Option<Location> {
+    fn metadata_member_location(&mut self, owner: &str, member: &str, doc_path: &str) -> Option<Location> {
         let (ty, member_name) = self.metadata_member_owner(owner, member)?;
+        if let Some(location) = decompiled_location(&ty.n, &ty.s, Some(&member_name)) {
+            return Some(location);
+        }
+        self.enqueue_decompile(&ty, Some(member_name.clone()), doc_path);
         let path = write_metadata_stub(&ty)?;
         let (_, members, _, _) = render_metadata_stub(&ty);
         let (_, line, column) = members
@@ -2875,7 +3200,7 @@ impl Main {
         let tag_qname = &text[name_start..name_start + name_len];
         if word_start >= name_start && word_start < name_start + name_len {
             let short = tag_qname.rsplit(':').next().unwrap_or(tag_qname);
-            return self.metadata_type_location(short);
+            return self.metadata_type_location(short, &doc.path);
         }
 
         // Attribute name under the caret inside the current tag.
@@ -2914,20 +3239,20 @@ impl Main {
             let dot_abs = token_start + dot;
             if word_start + word.len() <= dot_abs {
                 let owner_short = owner.rsplit(':').next().unwrap_or(owner);
-                return self.metadata_type_location(owner_short);
+                return self.metadata_type_location(owner_short, &doc.path);
             }
             if owner.starts_with("x:") || owner.starts_with("mc:") || owner.starts_with("d:") {
                 return None;
             }
             let owner_short = owner.rsplit(':').next().unwrap_or(owner);
-            return self.metadata_member_location(owner_short, member);
+            return self.metadata_member_location(owner_short, member, &doc.path);
         }
         if let Some((prefix, _)) = token.split_once(':') {
             if matches!(prefix, "x" | "mc" | "d" | "design" | "xmlns" | "xml") {
                 return None;
             }
         }
-        self.metadata_member_location(owner_short, token)
+        self.metadata_member_location(owner_short, token, &doc.path)
     }
 }
 
@@ -3143,6 +3468,11 @@ impl Plugin for Main {
             apply_case_insensitive_completion_to_open_projects();
         }
         if ctx.has("process:dotnet") {
+            if let Ok(dir) = host::fs::plugin_dir() {
+                if let Err(e) = ensure_decompiler(&dir) {
+                    host::log(LogLevel::Debug, &format!("Cannot extract the decompiler helper: {e}"));
+                }
+            }
             ensure_axsg_lsp();
         }
         Ok(())
@@ -3169,6 +3499,9 @@ impl Plugin for Main {
                     let key = norm(root).to_ascii_lowercase();
                     self.windows.remove(&key);
                     self.sessions.remove(&key);
+                }
+                Event::Timer(id) if id == DECOMPILE_TIMER => {
+                    self.on_decompile_timer(ctx);
                 }
                 Event::Timer(id) if id == PREVIEW_RELAYOUT_TIMER => {
                     if self.preview_layout == PreviewLayout::PreviewOnly && preview_enabled() {
@@ -3818,6 +4151,47 @@ namespace Demo.Views
         main.run_command("restart-preview", &inv, None).unwrap();
         assert_eq!(host.opened_settings(), vec![None, None]);
         assert!(main.sessions.is_empty());
+    }
+
+    #[test]
+    fn finds_symbols_in_decompiled_source() {
+        use openidea_plugin::mock::MockHost;
+        let _host = MockHost::install();
+        let dir = host::fs::plugin_dir().expect("plugin dir");
+        let path = join(&dir, "AvaloniaDecompiled-Test.DecompiledWidget.cs");
+        let source = r#"using Avalonia.Controls;
+namespace Test
+{
+    public class DecompiledWidget : ContentControl
+    {
+        public static readonly StyledProperty<int> CountProperty = AvaloniaProperty.Register<DecompiledWidget, int>("Count");
+
+        public int Count
+        {
+            get => GetValue(CountProperty);
+            set => SetValue(CountProperty, value);
+        }
+
+        public void Focus() { }
+    }
+}
+"#;
+        host::fs::write_file(&path, source).unwrap();
+
+        let class_location = decompiled_location("Test.DecompiledWidget", "DecompiledWidget", None).expect("class");
+        assert_eq!(class_location.path, path);
+        assert_eq!(class_location.range.start.line, 3);
+        assert_eq!(class_location.range.start.character, 17);
+
+        let field_location = decompiled_location("Test.DecompiledWidget", "DecompiledWidget", Some("CountProperty")).expect("field");
+        assert_eq!(field_location.range.start.line, 5);
+
+        let property_location = decompiled_location("Test.DecompiledWidget", "DecompiledWidget", Some("Count")).expect("property");
+        assert_eq!(property_location.range.start.line, 7);
+
+        // A missing member falls back to the type declaration instead of failing the jump.
+        let fallback = decompiled_location("Test.DecompiledWidget", "DecompiledWidget", Some("Missing")).expect("fallback");
+        assert_eq!(fallback.range.start.line, 3);
     }
 
     #[test]

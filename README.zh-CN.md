@@ -68,7 +68,7 @@
 - **自动安装 XAML 语言服务器**：启动时检查 `XamlToCSharpGenerator.LanguageServer.Tool`，缺失时执行 `dotnet tool install --global … --prerelease`，完成后提示重启 OpenIDEA 以发现 `axsg-lsp`。
 - **CommunityToolkit.MVVM 辅助**：在 C# 和 `.axaml` 中输入 `[` 可补全 `[ObservableProperty]`、`[RelayCommand]` 和依赖属性；在 `nameof(...)` 或实现部分方法时，会提示生成的属性/命令名（`Name`、`SaveCommand`、`SaveCancelCommand`）、`OnNameChanged` 钩子，以及 `NotifyCanExecuteChanged()`、`Cancel()`、`ExecuteAsync()` 等扩展方法。行内诊断会提示缺少 `using`、ViewModel 不是 `partial`、字段名不规范、`CanExecute`/`NotifyCanExecuteChangedFor` 目标不存在，以及 `Command="{Binding Save}"` 应改为 `SaveCommand` 等绑定问题。
 - **`.axaml` 和 C# 补全不区分大小写**：插件激活时会在 Avalonia 项目的 `.openidea/settings.toml` 中写入 `[editor.completion] matchCase = false`（保留已有注释和其他键）。OpenIDEA 会立即生效，因此 Roslyn、`axsg-lsp` 和本插件的提示都不区分大小写：输入 `open` 提示 `OpenWebUrlCommand`，输入 `but` 提示 `Button`，C# 中输入 `string` 也会提示 `String`。
-- **`.axaml` 中 Ctrl+左键跳转**：在绑定成员（生成的或手写的 ViewModel 属性/命令）、事件处理器、`x:Class`/`x:DataType` 类型、`StaticResource`/`x:Name` 引用上按 Ctrl+左键，会跳转到对应的 C# 声明。Avalonia 控件标签和属性（`Button`、`Command`、`Click`、`Grid.Row` 等）会打开根据项目引用的 Avalonia 程序集生成的元数据 C# 存根源码（包含该控件类型及其成员签名）。
+- **`.axaml` 中 Ctrl+左键跳转（含反编译源码）**：在绑定成员（生成的或手写的 ViewModel 属性/命令）、事件处理器、`x:Class`/`x:DataType` 类型、`StaticResource`/`x:Name` 引用上按 Ctrl+左键，会跳转到对应的 C# 声明。Avalonia 控件标签和属性（`Button`、`Command`、`Click`、`Grid.Row` 等）会像 Rider 一样，用 ILSpy 的 `ICSharpCode.Decompiler` 从项目实际引用的程序集**反编译出真实 C# 源码**并定位到对应类型/成员。首次点击某个类型时会立即打开签名存根，同时在后台排队反编译，完成后自动打开反编译源码文件并缓存到插件目录；之后再点击会直接跳进反编译源码。没有构建输出时仍回退到元数据签名存根。
 - 界面跟随 IDE 的明暗主题（使用 `--openidea-*` CSS 变量）。
 
 ## 环境要求
@@ -83,7 +83,7 @@
 
 ### 方式 A — 安装打包好的 `.oiplugin`
 
-先构建安装包（见[从源码构建](#从源码构建)），然后在 OpenIDEA 打开 **Settings › Plugins › 齿轮菜单 › Install Plugin from Package File…**，选择 `dist/kingxf.avalonia-0.1.8.oiplugin`（未签名包会弹出确认提示）。
+先构建安装包（见[从源码构建](#从源码构建)），然后在 OpenIDEA 打开 **Settings › Plugins › 齿轮菜单 › Install Plugin from Package File…**，选择 `dist/kingxf.avalonia-0.1.9.oiplugin`（未签名包会弹出确认提示）。
 
 ### 方式 B — 链接源码目录（开发用）
 
@@ -168,13 +168,21 @@ cp out/AvaloniaPreviewBridge.dll out/Avalonia.Remote.Protocol.dll \
    out/AvaloniaPreviewBridge.runtimeconfig.json out/AvaloniaPreviewBridge.deps.json \
    ../plugin/bridge-bin/
 
+# 1b. 构建反编译辅助程序（ICSharpCode.Decompiler）并同步到插件
+cd ../tools/AvaloniaDecompiler
+dotnet publish -c Release -o out
+cp out/AvaloniaDecompiler.dll out/ICSharpCode.Decompiler.dll \
+   out/AvaloniaDecompiler.runtimeconfig.json out/AvaloniaDecompiler.deps.json \
+   ../../plugin/decompiler-bin/
+cd ../..
+
 # 2. 构建插件
 cd ../plugin
 openidea-plugin build          # 等价于 cargo build --release --target wasm32-wasip2 + check
 # 或者：cargo build --release --target wasm32-wasip2
 
 # 3. 打安装包（未签名）
-openidea-plugin pack --out ../dist/kingxf.avalonia-0.1.8.oiplugin
+openidea-plugin pack --out ../dist/kingxf.avalonia-0.1.9.oiplugin
 ```
 
 需要发布新版本时，在仓库根目录运行：
@@ -193,7 +201,7 @@ scripts/release.sh --key ../kingxf.key --publisher kingxf
 cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.62 ide-host --bin openidea-plugin
 ```
 
-仓库里已经包含构建好的 `plugin/bridge-bin/*` 和 `plugin/dist/plugin.wasm`，不重新编译也可以直接 `openidea-plugin check` / `pack`。
+仓库里已经包含构建好的 `plugin/bridge-bin/*`、`plugin/decompiler-bin/*` 和 `plugin/dist/plugin.wasm`，不重新编译也可以直接 `openidea-plugin check` / `pack`。
 
 ## 发布到 OpenIDEA 插件市场
 
@@ -240,6 +248,7 @@ AvaloniaOpenIDEA/
 │  ├─ web/index.html           # 预览面板页面（单文件，无外部依赖）
 │  ├─ icons/avalonia.svg
 │  ├─ bridge-bin/              # 编译好的 .NET 桥接程序（会被打进 wasm）
+│  ├─ decompiler-bin/          # 编译好的类型反编译辅助程序（ICSharpCode.Decompiler，会被打进 wasm）
 │  └─ dist/plugin.wasm         # 构建出的组件
 ├─ bridge/                     # 桥接程序源码（C# / .NET 10，Avalonia.Remote.Protocol 12.2.2）
 │  ├─ AvaloniaPreviewBridge.csproj
@@ -248,6 +257,7 @@ AvaloniaOpenIDEA/
 ├─ scripts/release.sh          # 版本号加 1 + 测试 + 构建 + 打包
 ├─ scripts/generate-avalonia-metadata.sh # 重新生成内嵌 Avalonia API 索引
 ├─ tools/AvaloniaMetadataGenerator/      # 生成元数据 JSON 的 .NET 反射工具
+├─ tools/AvaloniaDecompiler/             # 用于「跳转到反编译源码」的 ICSharpCode.Decompiler 辅助程序
 ├─ README.md                   # English
 └─ README.zh-CN.md             # 简体中文
 ```

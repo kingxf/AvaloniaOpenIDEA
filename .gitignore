@@ -23,9 +23,11 @@ Thumbs.db
 plugin/target-test/
 tools/**/bin/
 tools/**/obj/
+tools/**/out/
 
 # Local agent notes and scratch build directories
 .workbuddy/
 plugin/target-test/
 tools/**/bin/
 tools/**/obj/
+tools/**/out/

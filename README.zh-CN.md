@@ -68,7 +68,7 @@
 - **自动安装 XAML 语言服务器**：启动时检查 `XamlToCSharpGenerator.LanguageServer.Tool`，缺失时执行 `dotnet tool install --global … --prerelease`，完成后提示重启 OpenIDEA 以发现 `axsg-lsp`。
 - **CommunityToolkit.MVVM 辅助**：在 C# 和 `.axaml` 中输入 `[` 可补全 `[ObservableProperty]`、`[RelayCommand]` 和依赖属性；在 `nameof(...)` 或实现部分方法时，会提示生成的属性/命令名（`Name`、`SaveCommand`、`SaveCancelCommand`）、`OnNameChanged` 钩子，以及 `NotifyCanExecuteChanged()`、`Cancel()`、`ExecuteAsync()` 等扩展方法。行内诊断会提示缺少 `using`、ViewModel 不是 `partial`、字段名不规范、`CanExecute`/`NotifyCanExecuteChangedFor` 目标不存在，以及 `Command="{Binding Save}"` 应改为 `SaveCommand` 等绑定问题。
 - **`.axaml` 和 C# 补全不区分大小写**：插件激活时会在 Avalonia 项目的 `.openidea/settings.toml` 中写入 `[editor.completion] matchCase = false`（保留已有注释和其他键）。OpenIDEA 会立即生效，因此 Roslyn、`axsg-lsp` 和本插件的提示都不区分大小写：输入 `open` 提示 `OpenWebUrlCommand`，输入 `but` 提示 `Button`，C# 中输入 `string` 也会提示 `String`。
-- **`.axaml` 中 Ctrl+左键跳转（含反编译源码）**：在绑定成员（生成的或手写的 ViewModel 属性/命令）、事件处理器、`x:Class`/`x:DataType` 类型、`StaticResource`/`x:Name` 引用上按 Ctrl+左键，会跳转到对应的 C# 声明。Avalonia 控件标签和属性（`Button`、`Command`、`Click`、`Grid.Row` 等）会像 Rider 一样，用 ILSpy 的 `ICSharpCode.Decompiler` 从项目实际引用的程序集**反编译出真实 C# 源码**并定位到对应类型/成员。首次点击某个类型时会立即打开签名存根，同时在后台排队反编译，完成后自动打开反编译源码文件并缓存到插件目录；之后再点击会直接跳进反编译源码。没有构建输出时仍回退到元数据签名存根。
+- **`.axaml` 中 Ctrl+左键跳转（纯反编译，无签名存根）**：在绑定成员（生成的或手写的 ViewModel 属性/命令）、事件处理器、`x:Class`/`x:DataType` 类型、`StaticResource`/`x:Name` 引用上按 Ctrl+左键，会跳转到对应的 C# 声明。Avalonia 控件标签和属性（`Button`、`Command`、`Click`、`Grid.Row` 等）完全走 Rider 风格的反编译跳转：用 ILSpy 的 `ICSharpCode.Decompiler` 从项目构建输出里的程序集解析类型/成员、反编译声明类型并打开对应成员位置，再把位置缓存到插件目录，后续点击立即跳转。不再生成插件自解析的元数据存根；需要项目已经有构建输出（`bin/Debug/<tfm>` 或 `bin/Release/<tfm>`）。
 - 界面跟随 IDE 的明暗主题（使用 `--openidea-*` CSS 变量）。
 
 ## 环境要求
@@ -83,7 +83,7 @@
 
 ### 方式 A — 安装打包好的 `.oiplugin`
 
-先构建安装包（见[从源码构建](#从源码构建)），然后在 OpenIDEA 打开 **Settings › Plugins › 齿轮菜单 › Install Plugin from Package File…**，选择 `dist/kingxf.avalonia-0.1.9.oiplugin`（未签名包会弹出确认提示）。
+先构建安装包（见[从源码构建](#从源码构建)），然后在 OpenIDEA 打开 **Settings › Plugins › 齿轮菜单 › Install Plugin from Package File…**，选择 `dist/kingxf.avalonia-0.1.10.oiplugin`（未签名包会弹出确认提示）。
 
 ### 方式 B — 链接源码目录（开发用）
 
@@ -140,7 +140,7 @@ public partial class MainViewModel : ObservableObject
 - **提示 "No .csproj file contains …"**：请把包含 Avalonia `.csproj` 的文件夹作为项目根目录打开，而不是上层未索引到它的目录。
 - **提示 "does not look like an Avalonia project"**：请引用 `Avalonia` NuGet 包并还原项目；预览器路径来自该包的 MSBuild 属性。
 - **提示 `Error during IL verification: Stack underflow at 0000: newobj`**：该页面的 `x:Class` 类型没有无参构造函数（依赖注入创建的视图常见这种情况）。Avalonia 运行时 XAML 编译器需要无参构造函数。桥接程序会自动去掉 `x:Class` 和事件处理器属性后重试，页面仍能渲染，但回退模式下不会执行后台代码；也可以自行给视图加一个设计期无参构造函数。
-- **`.axaml` 里补全 / 跳转仍有缺失**：控件、属性等 XAML 元数据由外部 `axsg-lsp` 语言服务器提供，插件会在启动时有 `dotnet` 的情况下自动安装；如果安装失败，请执行 `dotnet tool install --global XamlToCSharpGenerator.LanguageServer.Tool --prerelease`，重启 OpenIDEA，并确认项目可信且已还原。绑定到 ViewModel 成员（包括 `[ObservableProperty]`/`[RelayCommand]` 生成的成员）、事件处理器、`x:Class`/`x:DataType` 类型以及 `StaticResource`/`x:Name` 引用由本插件直接解析。控件类型和属性（如 `Button`、`Command`、`Grid.Row`）由插件内嵌的 Avalonia 元数据索引（根据项目引用的 Avalonia 程序集生成）在插件私有目录生成 `AvaloniaMetadata-*.cs` 存根源码并跳转；如果 OpenIDEA 弹出包含两个目标的候选列表，选择生成的存根文件即可。插件还会在项目的 `.openidea/settings.toml` 中写入 `[editor.completion] matchCase = false`，让所有来源的补全都不区分大小写；如需恢复区分大小写，可在设置中改回。
+- **`.axaml` 里补全 / 跳转仍有缺失**：控件、属性等 XAML 元数据由外部 `axsg-lsp` 语言服务器提供，插件会在启动时有 `dotnet` 的情况下自动安装；如果安装失败，请执行 `dotnet tool install --global XamlToCSharpGenerator.LanguageServer.Tool --prerelease`，重启 OpenIDEA，并确认项目可信且已还原。绑定到 ViewModel 成员（包括 `[ObservableProperty]`/`[RelayCommand]` 生成的成员）、事件处理器、`x:Class`/`x:DataType` 类型以及 `StaticResource`/`x:Name` 引用由本插件直接解析。控件标签和属性（如 `Button`、`Command`、`Grid.Row`）会从项目构建出的程序集反编译到插件私有目录的 `AvaloniaDecompiled-*.cs`（位置缓存在 `decompile-index.json`），首次点击某个类型需要等待后台反编译，之后立即跳转。插件还会在项目的 `.openidea/settings.toml` 中写入 `[editor.completion] matchCase = false`，让所有来源的补全都不区分大小写；如需恢复区分大小写，可在设置中改回。
 
 ### 新建视图文件
 
@@ -182,7 +182,7 @@ openidea-plugin build          # 等价于 cargo build --release --target wasm32
 # 或者：cargo build --release --target wasm32-wasip2
 
 # 3. 打安装包（未签名）
-openidea-plugin pack --out ../dist/kingxf.avalonia-0.1.9.oiplugin
+openidea-plugin pack --out ../dist/kingxf.avalonia-0.1.10.oiplugin
 ```
 
 需要发布新版本时，在仓库根目录运行：
@@ -218,23 +218,6 @@ cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.62 i
 4. 把 `.oiplugin` 上传到本仓库的 GitHub Release，并记下 SHA-256。
 5. 向 [l0ng-ai/openidea-plugins](https://github.com/l0ng-ai/openidea-plugins) 提 PR：新增 `publishers/kingxf.toml`（填公钥）和 `plugins/kingxf.avalonia.toml`（填仓库地址、版本、包下载地址、sha256）。CI 校验通过后，约一小时内同步到 IDE 的默认市场。
 
-## 更新 Avalonia 元数据索引
-
-`plugin/src/avalonia_metadata.json` 会编译进 Wasm，并随每个 `.oiplugin` 安装包一起发布。**用户不需要任何额外操作**：升级插件时新的索引会随插件代码一起更新，不需要安装人员运行生成器。
-
-该索引目前从已构建项目的 Avalonia 程序集生成（Avalonia 12.2.2，共 2,104 个公开类型）。Avalonia 更新公开 API 后，维护者重新生成索引并发布新版本插件即可：
-
-```bash
-# 先构建任意 Avalonia 程序，然后把输出目录（或 NuGet 的 lib/netX.Y 目录）传进去
-scripts/generate-avalonia-metadata.sh path/to/MyApp/bin/Release/net10.0
-scripts/release.sh
-```
-
-版本说明：
-
-- 随包发布的索引是 Avalonia 公开 API 的快照/超集。使用 Avalonia 11.x 或其他 12.x 版本的项目，只要类型和成员没变就能继续跳转；Avalonia 后来新增的控件或属性在重新生成索引并发布新插件前不会出现在存根里。
-- 生成存根中的成员签名反映生成时的快照（12.2.2），不一定与项目精确的 Avalonia 版本一致；跳转定位仍按类型/成员名匹配。
-- 索引只在插件发布时重新生成。如果将来需要严格按项目实际 Avalonia 版本生成，可以在插件激活时调用 `tools/AvaloniaMetadataGenerator` 按项目生成并缓存；当前采用发布期快照，保证启动和 Ctrl+左键响应接近零开销。
 
 ## 仓库结构
 
@@ -244,7 +227,6 @@ AvaloniaOpenIDEA/
 │  ├─ plugin.toml              # 清单：ID、权限、命令、设置、Web 标签页
 │  ├─ Cargo.toml / Cargo.lock
 │  ├─ src/lib.rs               # 插件逻辑（预览会话、轮询、项目脚手架、MVVM 提供器、定义跳转）
-│  ├─ src/avalonia_metadata.json # Avalonia API 元数据索引，用于元数据存根源码跳转
 │  ├─ web/index.html           # 预览面板页面（单文件，无外部依赖）
 │  ├─ icons/avalonia.svg
 │  ├─ bridge-bin/              # 编译好的 .NET 桥接程序（会被打进 wasm）
@@ -255,8 +237,6 @@ AvaloniaOpenIDEA/
 │  └─ Program.cs               # BSON 握手、PNG 编码、JSON 行 stdio 协议
 ├─ sdk/openidea-plugin/        # 从 OpenIDEA v0.1.62 复制的 Rust 插件 SDK（Apache-2.0）
 ├─ scripts/release.sh          # 版本号加 1 + 测试 + 构建 + 打包
-├─ scripts/generate-avalonia-metadata.sh # 重新生成内嵌 Avalonia API 索引
-├─ tools/AvaloniaMetadataGenerator/      # 生成元数据 JSON 的 .NET 反射工具
 ├─ tools/AvaloniaDecompiler/             # 用于「跳转到反编译源码」的 ICSharpCode.Decompiler 辅助程序
 ├─ README.md                   # English
 └─ README.zh-CN.md             # 简体中文

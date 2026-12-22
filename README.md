@@ -70,7 +70,7 @@ Design notes:
 - **Auto-installed XAML language server** — on startup the plugin checks for `XamlToCSharpGenerator.LanguageServer.Tool` and installs it with `dotnet tool install --global … --prerelease` when needed, then asks you to restart OpenIDEA so `axsg-lsp` is discovered.
 - **CommunityToolkit.MVVM assistance** — in C# and `.axaml`, completion offers `[ObservableProperty]`, `[RelayCommand]`, dependency attributes, generated property/command names (`Name`, `SaveCommand`, `SaveCancelCommand`), generated partial hooks (`OnNameChanged`), and command extension methods (`NotifyCanExecuteChanged()`, `Cancel()`, `ExecuteAsync()`). Inline diagnostics flag a missing `using`, a non-partial view model, unusual field names, unresolved `CanExecute`/`NotifyCanExecuteChangedFor` targets, and command bindings such as `Command="{Binding Save}"` instead of `SaveCommand`.
 - **Case-insensitive completion in `.axaml` and C#** — on activation for an Avalonia project, the plugin adds `[editor.completion] matchCase = false` to the project's `.openidea/settings.toml` (preserving existing comments and keys). OpenIDEA applies it immediately, so Roslyn, `axsg-lsp` and plugin suggestions all match regardless of letter case: `open` suggests `OpenWebUrlCommand`, `but` suggests `Button`, and `string` suggests `String` in C#.
-- **Ctrl+click navigation in `.axaml`** — Go to Definition on a binding member (generated or handwritten ViewModel properties/commands), an event handler, `x:Class`/`x:DataType` types, or a `StaticResource`/`x:Name` reference jumps to its C# declaration. Avalonia control tags and attributes (`Button`, `Command`, `Click`, `Grid.Row`,…) are **decompiled to real C# source** from the project's referenced assemblies with ILSpy's `ICSharpCode.Decompiler` and opened at the clicked type/member — like Rider's decompiled navigation. The first click on a type opens the generated signature stub immediately and queues the decompilation in the background; the decompiled file opens automatically a moment later and is cached in the plugin directory, so later clicks jump straight to the real decompiled source. The metadata-as-source stub remains the fallback when no build output is available.
+- **Ctrl+click navigation in `.axaml`** — Go to Definition on a binding member (generated or handwritten ViewModel properties/commands), an event handler, `x:Class`/`x:DataType` types, or a `StaticResource`/`x:Name` reference jumps to its C# declaration. Avalonia control tags and attributes (`Button`, `Command`, `Click`, `Grid.Row`,…) are **decompiled to real C# source** from the project's built assemblies with ILSpy's `ICSharpCode.Decompiler`, exactly like Rider's decompiled navigation: the click resolves the type/member, decompiles the declaring type in the background and opens the decompiled file at that member, then caches the location in the plugin directory so later clicks jump there instantly. There is no plugin-generated metadata stub; the project needs a build output (`bin/Debug/<tfm>` or `bin/Release/<tfm>`).
 - Follows the IDE light/dark theme via the `--openidea-*` CSS variables.
 
 ## Requirements
@@ -85,7 +85,7 @@ Design notes:
 
 ### Option A — install a packaged `.oiplugin`
 
-Build the package (see [Build from source](#build-from-source)), then in OpenIDEA open **Settings › Plugins › gear menu › Install Plugin from Package File…** and pick `dist/kingxf.avalonia-0.1.9.oiplugin` (unsigned packages install with a confirmation prompt).
+Build the package (see [Build from source](#build-from-source)), then in OpenIDEA open **Settings › Plugins › gear menu › Install Plugin from Package File…** and pick `dist/kingxf.avalonia-0.1.10.oiplugin` (unsigned packages install with a confirmation prompt).
 
 ### Option B — link the source folder (development)
 
@@ -143,7 +143,7 @@ The provider is intentionally text-based and cached so it stays inside OpenIDEA'
 - **"No .csproj file contains …"**: open the folder that contains the Avalonia `.csproj` as the project root, not a parent solution folder that does not index it.
 - **"does not look like an Avalonia project"**: reference the `Avalonia` NuGet package and restore the project; the previewer path comes from an MSBuild property of that package.
 - **"Error during IL verification: Stack underflow at 0000: newobj"**: the `x:Class` type of that view has no parameterless constructor (typical for DI-created views). Avalonia's runtime XAML compiler needs one. The bridge automatically retries with a design-safe copy of the XAML (without `x:Class` and event-handler attributes), so the page still renders; code-behind handlers are not executed in that fallback. You can also add a design-time parameterless constructor to the view yourself.
-- **`.axaml` completion / navigation still misses some items**: controls, properties and other XAML metadata come from the external `axsg-lsp` language server; the plugin installs it automatically at startup when `dotnet` is available. If installation failed, run `dotnet tool install --global XamlToCSharpGenerator.LanguageServer.Tool --prerelease` manually, restart OpenIDEA, and make sure the project is trusted and restored. Bindings to ViewModel members (including `[ObservableProperty]`/`[RelayCommand]` output), event handlers, `x:Class`/`x:DataType` types and `StaticResource`/`x:Name` references are resolved by this plugin directly. Control types/attributes are served from the plugin's embedded Avalonia metadata index (generated from the referenced Avalonia assemblies) as `AvaloniaMetadata-*.cs` files under the plugin's private data directory; if OpenIDEA shows a chooser with two targets, pick the generated file. The plugin also sets `[editor.completion] matchCase = false` in the project's `.openidea/settings.toml` so completion from every source ignores case; if you prefer case-sensitive completion, set it back to `true` in Settings.
+- **`.axaml` completion / navigation still misses some items**: controls, properties and other XAML metadata come from the external `axsg-lsp` language server; the plugin installs it automatically at startup when `dotnet` is available. If installation failed, run `dotnet tool install --global XamlToCSharpGenerator.LanguageServer.Tool --prerelease` manually, restart OpenIDEA, and make sure the project is trusted and restored. Bindings to ViewModel members (including `[ObservableProperty]`/`[RelayCommand]` output), event handlers, `x:Class`/`x:DataType` types and `StaticResource`/`x:Name` references are resolved by this plugin directly. Control tags and attributes are resolved and decompiled from the project's built assemblies into `AvaloniaDecompiled-*.cs` files under the plugin's private data directory (cached in `decompile-index.json`), so the first click on a type may take a moment while the decompiler prepares it; subsequent clicks are immediate. The plugin also sets `[editor.completion] matchCase = false` in the project's `.openidea/settings.toml` so completion from every source ignores case; if you prefer case-sensitive completion, set it back to `true` in Settings.
 
 ### Create Avalonia view files
 
@@ -185,7 +185,7 @@ openidea-plugin build          # cargo build --release --target wasm32-wasip2 + 
 # or: cargo build --release --target wasm32-wasip2
 
 # 3. Pack an installable package (unsigned)
-openidea-plugin pack --out ../dist/kingxf.avalonia-0.1.9.oiplugin
+openidea-plugin pack --out ../dist/kingxf.avalonia-0.1.10.oiplugin
 ```
 
 To cut a release with an automatically incremented patch version, run from the repository root:
@@ -221,23 +221,6 @@ The repository already contains the built `plugin/bridge-bin/*`, `plugin/decompi
 4. Attach the `.oiplugin` to a GitHub Release of this repository and note its SHA-256.
 5. Open a pull request against [l0ng-ai/openidea-plugins](https://github.com/l0ng-ai/openidea-plugins): add `publishers/kingxf.toml` (public key) and `plugins/kingxf.avalonia.toml` (repository, version, package URL, sha256). After CI verifies the package, the default marketplace picks it up within about an hour.
 
-## Updating the Avalonia metadata index
-
-`plugin/src/avalonia_metadata.json` is baked into the Wasm and ships inside every `.oiplugin` release. **Users never run a generator or install anything by hand**: updating the plugin delivers the new index together with the plugin code.
-
-The index is generated from the Avalonia assemblies referenced by a built project (currently Avalonia 12.2.2, 2,104 public types). When Avalonia changes its public API, regenerate it and cut a new plugin release:
-
-```bash
-# Build any Avalonia program once, then point to its output (or a NuGet lib/netX.Y folder)
-scripts/generate-avalonia-metadata.sh path/to/MyApp/bin/Release/net10.0
-scripts/release.sh
-```
-
-Version notes:
-
-- The shipped index is a snapshot/superset of the public Avalonia API. Projects using Avalonia 11.x or another 12.x build keep working for unchanged types and members; a newly added control or property is absent until the index is regenerated and a new plugin release is published.
-- Member signatures in the generated stubs reflect the snapshot (12.2.2), not necessarily the project's exact Avalonia version; navigation still targets the matching type/member name.
-- Regeneration is done at plugin release time only. If exact per-project Avalonia versions become necessary, a future version can call `tools/AvaloniaMetadataGenerator` per project at activation and cache the result, but the current release-time snapshot keeps startup and click latency near zero.
 
 ## Repository layout
 
@@ -247,7 +230,6 @@ AvaloniaOpenIDEA/
 │  ├─ plugin.toml              # manifest: id, permissions, commands, settings, web tab
 │  ├─ Cargo.toml / Cargo.lock
 │  ├─ src/lib.rs               # plugin logic (preview session, polling, scaffolding, MVVM providers, definition)
-│  ├─ src/avalonia_metadata.json # Avalonia API metadata index for metadata-as-source navigation
 │  ├─ web/index.html           # preview pane page (single file, no external deps)
 │  ├─ icons/avalonia.svg
 │  ├─ bridge-bin/              # prebuilt .NET bridge, embedded into the wasm
@@ -258,8 +240,6 @@ AvaloniaOpenIDEA/
 │  └─ Program.cs               # BSON handshake, PNG encoder, JSON-line stdio protocol
 ├─ sdk/openidea-plugin/        # Rust plugin SDK copied from OpenIDEA v0.1.62 (Apache-2.0)
 ├─ scripts/release.sh          # bump patch version + test + build + pack
-├─ scripts/generate-avalonia-metadata.sh # rebuild the embedded Avalonia API index
-├─ tools/AvaloniaMetadataGenerator/      # .NET reflection generator for the metadata JSON
 ├─ tools/AvaloniaDecompiler/             # ICSharpCode.Decompiler helper for Go to Decompiled Source
 ├─ README.md                   # English
 └─ README.zh-CN.md             # 简体中文

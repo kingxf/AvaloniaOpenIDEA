@@ -29,7 +29,7 @@ use openidea_plugin::{
     Context, Diagnostic, Error, Event, EventKind, FileKind, Invocation, Location, LogLevel,
     NotificationLevel, PickItem, Plugin, Position, Project, Range, Severity, register_plugin,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// `[[contributes.webTabs]]` id and the per-window key of the single preview tab.
@@ -69,11 +69,38 @@ const DECOMPILER_FILES: [(&str, &[u8]); 4] = [
 const DECOMPILE_TIMER: &str = "decompile-poll";
 
 #[derive(Clone)]
+enum DecompileKind {
+    Type { name: String },
+    Member { owner: String, member: String },
+}
+
+#[derive(Clone)]
 struct DecompileRequest {
-    type_full: String,
-    type_short: String,
-    member: Option<String>,
+    /// Cache key in `decompile-index.json` (e.g. `T|Button`, `M|Button|Content`).
+    key: String,
+    kind: DecompileKind,
     doc_path: String,
+}
+
+/// A verified jump target in a decompiled C# file, persisted between sessions.
+#[derive(Clone, Serialize, Deserialize)]
+struct CachedLocation {
+    path: String,
+    line: u32,
+    col: u32,
+    width: u32,
+}
+
+impl CachedLocation {
+    fn into_location(self) -> Location {
+        Location {
+            path: self.path,
+            range: Range::new(
+                Position::new(self.line, self.col),
+                Position::new(self.line, self.col + self.width),
+            ),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -116,29 +143,6 @@ struct MvvmSymbols {
     uses_component_model: bool,
     uses_input: bool,
     first_generator_line: Option<u32>,
-}
-
-/// Avalonia API metadata used as a metadata-as-source fallback for XAML
-/// controls and attributes (generated from the referenced Avalonia assemblies).
-#[derive(Clone, Debug, Deserialize)]
-struct MetadataMember {
-    /// `P` property, `F` field, `E` event, `M` method.
-    k: String,
-    n: String,
-    s: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct MetadataType {
-    /// Full type name, e.g. `Avalonia.Controls.Button`.
-    n: String,
-    /// Short type name.
-    s: String,
-    /// Base type full name (empty for `System.Object`).
-    b: String,
-    /// `class`, `struct`, `interface` or `enum`.
-    k: String,
-    m: Vec<MetadataMember>,
 }
 
 /// Cache of generated MVVM members across the project. Refreshed when the
@@ -256,8 +260,6 @@ struct Main {
     preview_layout: PreviewLayout,
     /// Cached CommunityToolkit.Mvvm generated members for editor assistance.
     mvvm: MvvmIndex,
-    /// Parsed Avalonia metadata index; loaded once on activation/first use.
-    metadata: Option<Vec<MetadataType>>,
     /// True after `preview.enabled` was observed as off: the previewer processes
     /// have been stopped and nothing runs until the setting is turned back on.
     preview_disabled: bool,
@@ -267,6 +269,8 @@ struct Main {
     decompile_timer_active: bool,
     /// csproj path -> directory of its built assemblies (cached for decompilation).
     decompile_dirs: HashMap<String, String>,
+    /// Cached symbol positions in decompiled files (`decompile-index.json`).
+    decompile_index: HashMap<String, CachedLocation>,
 }
 
 impl Default for Main {
@@ -279,11 +283,11 @@ impl Default for Main {
             windows: HashMap::new(),
             preview_layout: PreviewLayout::Split,
             mvvm: MvvmIndex::default(),
-            metadata: None,
             preview_disabled: false,
             pending_decompiles: Vec::new(),
             decompile_timer_active: false,
             decompile_dirs: HashMap::new(),
+            decompile_index: HashMap::new(),
         }
     }
 }
@@ -1298,6 +1302,19 @@ fn ensure_decompiler(dir: &str) -> Result<(), Error> {
     ensure_tool_files(dir, &DECOMPILER_FILES, "decompiler")
 }
 
+fn decompile_index_path() -> Option<String> {
+    let dir = host::fs::plugin_dir().ok()?;
+    Some(join(&dir, "decompile-index.json"))
+}
+
+fn load_decompile_index() -> HashMap<String, CachedLocation> {
+    let Some(path) = decompile_index_path() else { return HashMap::new() };
+    host::fs::read_file(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<HashMap<String, CachedLocation>>(&text).ok())
+        .unwrap_or_default()
+}
+
 fn decompiled_file_path(type_full: &str) -> Option<String> {
     let dir = host::fs::plugin_dir().ok()?;
     let safe: String = type_full
@@ -1390,8 +1407,16 @@ fn decompiled_location(type_full: &str, type_short: &str, member: Option<&str>) 
     let text = host::fs::read_file(&path).ok()?;
     let lines: Vec<&str> = text.lines().collect();
     let (type_line, type_col) = find_type_decl_line(&lines, type_short)?;
-    let (line, col, width) = match member.and_then(|name| find_member_decl_line(&lines, name).map(|p| (p, name))) {
-        Some(((line, col), name)) => (line, col, utf16_len(name)),
+    let found_member = member.and_then(|name| {
+        find_member_decl_line(&lines, name)
+            .map(|pos| (pos, name.to_string()))
+            .or_else(|| {
+                let property_field = format!("{name}Property");
+                find_member_decl_line(&lines, &property_field).map(|pos| (pos, property_field))
+            })
+    });
+    let (line, col, width) = match found_member {
+        Some(((line, col), name)) => (line, col, utf16_len(&name)),
         None => (type_line, type_col, utf16_len(type_short)),
     };
     Some(Location {
@@ -2785,7 +2810,7 @@ impl Main {
         if let Some(location) = self.resolve_type_definition(doc, &word, project.as_ref()) {
             return vec![location];
         }
-        if let Some(location) = self.avalonia_metadata_definition(doc, word_start, &word) {
+        if let Some(location) = self.decompiled_xaml_definition(doc, word_start, &word) {
             return vec![location];
         }
         if let Some(location) = self.resolve_member_definition(doc, &word, project.as_ref()) {
@@ -2908,65 +2933,6 @@ impl Main {
         None
     }
 
-    fn ensure_metadata(&mut self) {
-        if self.metadata.is_none() {
-            self.metadata = Some(
-                serde_json::from_str(include_str!("avalonia_metadata.json")).unwrap_or_else(|e| {
-                    host::log(LogLevel::Debug, &format!("Cannot parse embedded Avalonia metadata: {e}"));
-                    Vec::new()
-                }),
-            );
-        }
-    }
-
-    fn metadata_type_by_name(&self, name: &str) -> Option<MetadataType> {
-        let types = self.metadata.as_ref()?;
-        let name = name.rsplit(':').next().unwrap_or(name);
-        if let Some(ty) = types.iter().find(|ty| ty.n == name) {
-            return Some(ty.clone());
-        }
-        let mut fallback = None;
-        for ty in types {
-            if ty.s == name || ty.s.eq_ignore_ascii_case(name) {
-                if ty.n.starts_with("Avalonia.Controls.") {
-                    return Some(ty.clone());
-                }
-                if fallback.is_none() {
-                    fallback = Some(ty);
-                }
-            }
-        }
-        fallback.cloned()
-    }
-
-    fn metadata_member_owner(&self, owner: &str, member: &str) -> Option<(MetadataType, String)> {
-        let mut current = self.metadata_type_by_name(owner)?;
-        for _ in 0..16 {
-            let found = current
-                .m
-                .iter()
-                .find(|m| m.n.eq_ignore_ascii_case(member))
-                .map(|m| m.n.clone());
-            if let Some(name) = found {
-                return Some((current, name));
-            }
-            let property_field = format!("{member}Property");
-            let found = current
-                .m
-                .iter()
-                .find(|m| m.n.eq_ignore_ascii_case(&property_field))
-                .map(|m| m.n.clone());
-            if let Some(name) = found {
-                return Some((current, name));
-            }
-            if current.b.is_empty() {
-                break;
-            }
-            current = self.metadata_type_by_name(&current.b)?;
-        }
-        None
-    }
-
     /// Directory holding the project's built assemblies (where Avalonia and
     /// third-party reference DLLs live), used by the background decompiler.
     fn resolve_assemblies_dir(&mut self, project: &Project, doc_path: &str) -> Option<String> {
@@ -3013,38 +2979,35 @@ impl Main {
         Some(dir)
     }
 
-    fn enqueue_decompile(&mut self, ty: &MetadataType, member: Option<String>, doc_path: &str) {
-        if ty.n.contains('+') || ty.n.contains('/') {
-            return;
+    /// Returns the cached decompiled symbol immediately or queues a background
+    /// decompilation for `key` and returns `None` (no plugin-generated stub).
+    fn request_decompile_location(&mut self, key: String, kind: DecompileKind, doc_path: &str) -> Option<Location> {
+        if let Some(cached) = self.decompile_index.get(&key) {
+            return Some(cached.clone().into_location());
         }
-        if let Some(existing) = self.pending_decompiles.iter_mut().find(|request| request.type_full == ty.n) {
-            if existing.member.is_none() && member.is_some() {
-                existing.member = member;
-            }
-            return;
+        if self.pending_decompiles.iter().any(|request| request.key == key) {
+            return None;
         }
         if self.pending_decompiles.len() >= 32 {
-            return;
+            return None;
         }
         self.pending_decompiles.push(DecompileRequest {
-            type_full: ty.n.clone(),
-            type_short: ty.s.clone(),
-            member,
+            key,
+            kind,
             doc_path: doc_path.to_string(),
         });
+        self.arm_decompile_timer();
+        None
+    }
+
+    fn arm_decompile_timer(&mut self) {
         if !self.decompile_timer_active && host::schedule(DECOMPILE_TIMER, 250).is_ok() {
             self.decompile_timer_active = true;
         }
     }
 
-    fn arm_decompile_timer(&mut self) {
-        if !self.decompile_timer_active && host::schedule(DECOMPILE_TIMER, 300).is_ok() {
-            self.decompile_timer_active = true;
-        }
-    }
-
-    /// Runs one queued decompilation and opens its result at the requested
-    /// symbol. Called from a Timer event or a windowed preview poll.
+    /// Runs one queued decompilation and opens the decompiled file at the
+    /// requested type/member. Called from a Timer event or a windowed poll.
     fn process_pending_decompiles(&mut self, ctx: &Invocation) {
         let Some(request) = self.pending_decompiles.first().cloned() else { return };
         let Some(project) = ctx.project().or_else(|| host::project_of(&request.doc_path)) else {
@@ -3054,7 +3017,7 @@ impl Main {
         let Some(assemblies_dir) = self.resolve_assemblies_dir(&project, &request.doc_path) else {
             host::log(
                 LogLevel::Debug,
-                &format!("decompile {}: no built assemblies found for {}", request.type_full, request.doc_path),
+                &format!("decompile {}: no built assemblies found for {}", request.key, request.doc_path),
             );
             self.pending_decompiles.remove(0);
             return;
@@ -3068,46 +3031,89 @@ impl Main {
             self.pending_decompiles.remove(0);
             return;
         }
-        let Some(out_path) = decompiled_file_path(&request.type_full) else {
-            self.pending_decompiles.remove(0);
-            return;
-        };
         let helper = join(&plugin_dir, "AvaloniaDecompiler.dll");
-        host::log(
-            LogLevel::Debug,
-            &format!("decompiling {} from {}", request.type_full, assemblies_dir),
-        );
-        let cmd = Command::new("dotnet").args([
+        let (type_name, member) = match &request.kind {
+            DecompileKind::Type { name } => (name.clone(), None),
+            DecompileKind::Member { owner, member } => (owner.clone(), Some(member.clone())),
+        };
+        let mut command = Command::new("dotnet").args([
             helper.as_str(),
             "--assemblies",
             assemblies_dir.as_str(),
+            "--out-dir",
+            plugin_dir.as_str(),
             "--type",
-            request.type_full.as_str(),
-            "--out",
-            out_path.as_str(),
+            type_name.as_str(),
         ]);
-        let result = host::run_command(&cmd, Some(&project), None);
+        if let Some(member) = &member {
+            command = command.arg("--member").arg(member.as_str());
+        }
+        host::log(
+            LogLevel::Debug,
+            &format!("decompiling {} (member {:?}) from {}", request.key, member, assemblies_dir),
+        );
+        let result = host::run_command(&command, Some(&project), None);
         self.pending_decompiles.remove(0);
         match result {
             Ok(output) if output.status == Some(0) => {
-                if let Some(location) = decompiled_location(&request.type_full, &request.type_short, request.member.as_deref()) {
-                    let _ = host::open_location(&location.path, location.range.start.line, location.range.start.character);
+                let response = output
+                    .stdout
+                    .lines()
+                    .rev()
+                    .find_map(|line| serde_json::from_str::<Value>(line).ok());
+                let Some(response) = response else {
+                    host::log(LogLevel::Debug, &format!("decompile {}: invalid helper output", request.key));
+                    return;
+                };
+                if response.get("ok").and_then(Value::as_bool) != Some(true) {
                     host::log(
                         LogLevel::Debug,
-                        &format!("decompiled {} -> {}:{}", request.type_full, location.path, location.range.start.line + 1),
+                        &format!(
+                            "decompile {} failed: {}",
+                            request.key,
+                            response.get("error").and_then(Value::as_str).unwrap_or("unknown error")
+                        ),
                     );
+                    return;
                 }
+                let Some(full_type) = response.get("fullType").and_then(Value::as_str) else { return };
+                let type_short = full_type.rsplit('.').next().unwrap_or(full_type);
+                let Some(mut location) = decompiled_location(full_type, type_short, member.as_deref()) else {
+                    host::log(LogLevel::Debug, &format!("decompile {}: symbols not found in source", request.key));
+                    return;
+                };
+                if let Some(file) = response.get("file").and_then(Value::as_str) {
+                    location.path = file.to_string();
+                }
+                let cached = CachedLocation {
+                    path: location.path.clone(),
+                    line: location.range.start.line,
+                    col: location.range.start.character,
+                    width: location.range.end.character.saturating_sub(location.range.start.character),
+                };
+                self.decompile_index.insert(request.key.clone(), cached);
+                self.save_decompile_index();
+                let _ = host::open_location(&location.path, location.range.start.line, location.range.start.character);
+                host::log(
+                    LogLevel::Debug,
+                    &format!(
+                        "decompiled {} -> {}:{}",
+                        request.key,
+                        location.path,
+                        location.range.start.line + 1
+                    ),
+                );
             }
             Ok(output) => host::log(
                 LogLevel::Debug,
                 &format!(
                     "decompile {} failed (exit {:?}): {}",
-                    request.type_full,
+                    request.key,
                     output.status,
                     tail(&format!("{}{}", output.stdout, output.stderr), 600)
                 ),
             ),
-            Err(e) => host::log(LogLevel::Debug, &format!("decompile {} failed: {e}", request.type_full)),
+            Err(e) => host::log(LogLevel::Debug, &format!("decompile {} failed: {e}", request.key)),
         }
     }
 
@@ -3127,53 +3133,17 @@ impl Main {
         }
     }
 
-    fn metadata_type_location(&mut self, name: &str, doc_path: &str) -> Option<Location> {
-        let ty = self.metadata_type_by_name(name)?;
-        if let Some(location) = decompiled_location(&ty.n, &ty.s, None) {
-            return Some(location);
+    fn save_decompile_index(&self) {
+        let Some(path) = decompile_index_path() else { return };
+        if let Ok(text) = serde_json::to_string(&self.decompile_index) {
+            let _ = host::fs::write_file(&path, &text);
         }
-        self.enqueue_decompile(&ty, None, doc_path);
-        let path = write_metadata_stub(&ty)?;
-        let (_, _, class_line, class_col) = render_metadata_stub(&ty);
-        Some(Location {
-            path,
-            range: Range::new(
-                Position::new(class_line, class_col),
-                Position::new(class_line, class_col + utf16_len(&ty.s)),
-            ),
-        })
     }
 
-    fn metadata_member_location(&mut self, owner: &str, member: &str, doc_path: &str) -> Option<Location> {
-        let (ty, member_name) = self.metadata_member_owner(owner, member)?;
-        if let Some(location) = decompiled_location(&ty.n, &ty.s, Some(&member_name)) {
-            return Some(location);
-        }
-        self.enqueue_decompile(&ty, Some(member_name.clone()), doc_path);
-        let path = write_metadata_stub(&ty)?;
-        let (_, members, _, _) = render_metadata_stub(&ty);
-        let (_, line, column) = members
-            .into_iter()
-            .find(|(name, _, _)| name.eq_ignore_ascii_case(&member_name))?;
-        Some(Location {
-            path,
-            range: Range::new(
-                Position::new(line, column),
-                Position::new(line, column + utf16_len(&member_name)),
-            ),
-        })
-    }
-
-    fn avalonia_metadata_definition(
-        &mut self,
-        doc: &EditorDocument,
-        word_start: usize,
-        word: &str,
-    ) -> Option<Location> {
-        self.ensure_metadata();
-        if self.metadata.as_ref().is_none_or(Vec::is_empty) {
-            return None;
-        }
+    /// Resolves a XAML control tag or attribute to decompiled C# source:
+    /// a cached symbol is returned at once (fast path); otherwise the helper
+    /// resolves, decompiles and opens it in the background.
+    fn decompiled_xaml_definition(&mut self, doc: &EditorDocument, word_start: usize, word: &str) -> Option<Location> {
         let text = &doc.text;
         let before_word = text.get(..word_start)?;
         let lt = before_word.rfind('<')?;
@@ -3200,7 +3170,11 @@ impl Main {
         let tag_qname = &text[name_start..name_start + name_len];
         if word_start >= name_start && word_start < name_start + name_len {
             let short = tag_qname.rsplit(':').next().unwrap_or(tag_qname);
-            return self.metadata_type_location(short, &doc.path);
+            return self.request_decompile_location(
+                format!("T|{short}"),
+                DecompileKind::Type { name: short.to_string() },
+                &doc.path,
+            );
         }
 
         // Attribute name under the caret inside the current tag.
@@ -3239,88 +3213,33 @@ impl Main {
             let dot_abs = token_start + dot;
             if word_start + word.len() <= dot_abs {
                 let owner_short = owner.rsplit(':').next().unwrap_or(owner);
-                return self.metadata_type_location(owner_short, &doc.path);
+                return self.request_decompile_location(
+                    format!("T|{owner_short}"),
+                    DecompileKind::Type { name: owner_short.to_string() },
+                    &doc.path,
+                );
             }
             if owner.starts_with("x:") || owner.starts_with("mc:") || owner.starts_with("d:") {
                 return None;
             }
             let owner_short = owner.rsplit(':').next().unwrap_or(owner);
-            return self.metadata_member_location(owner_short, member, &doc.path);
+            return self.request_decompile_location(
+                format!("M|{owner_short}|{member}"),
+                DecompileKind::Member { owner: owner_short.to_string(), member: member.to_string() },
+                &doc.path,
+            );
         }
         if let Some((prefix, _)) = token.split_once(':') {
             if matches!(prefix, "x" | "mc" | "d" | "design" | "xmlns" | "xml") {
                 return None;
             }
         }
-        self.metadata_member_location(owner_short, token, &doc.path)
+        self.request_decompile_location(
+            format!("M|{owner_short}|{token}"),
+            DecompileKind::Member { owner: owner_short.to_string(), member: token.to_string() },
+            &doc.path,
+        )
     }
-}
-
-fn render_metadata_stub(ty: &MetadataType) -> (String, Vec<(String, u32, u32)>, u32, u32) {
-    let namespace = ty.n.rsplit_once('.').map(|(namespace, _)| namespace).unwrap_or("");
-    let mut lines: Vec<String> = Vec::new();
-    lines.push("// Avalonia metadata as source (generated by the Avalonia UI plugin)".to_string());
-    lines.push(String::new());
-    let indent = if namespace.is_empty() { "" } else { "    " };
-    if !namespace.is_empty() {
-        lines.push(format!("namespace {namespace}"));
-        lines.push("{".to_string());
-    }
-    let base = if ty.b.is_empty() { String::new() } else { format!(" : {}", ty.b) };
-    let class_line = lines.len() as u32;
-    let class_text = format!("{indent}public {} {}{base}", ty.k, ty.s);
-    let class_col = class_text
-        .find(&ty.s)
-        .map(|i| class_text[..i].chars().map(|c| c.len_utf16() as u32).sum())
-        .unwrap_or(0);
-    lines.push(class_text);
-    lines.push(format!("{indent}{{"));
-    let member_indent = format!("{indent}    ");
-    let mut members = Vec::new();
-    for member in &ty.m {
-        let line = match member.k.as_str() {
-            "P" => format!("{member_indent}public {} {} {{ get; set; }}", member.s, member.n),
-            "F" => format!("{member_indent}public {} {};", member.s, member.n),
-            "E" => format!("{member_indent}public event {} {};", member.s, member.n),
-            _ => {
-                let (ret, params) = member.s.split_once('(').unwrap_or((member.s.as_str(), ")"));
-                format!(
-                    "{member_indent}public {} {}({}) {{ }}",
-                    ret.trim(),
-                    member.n,
-                    params.trim_end_matches(')')
-                )
-            }
-        };
-        let line_no = lines.len() as u32;
-        let column = find_identifier(&line, &member.n)
-            .map(|i| line[..i].chars().map(|c| c.len_utf16() as u32).sum())
-            .unwrap_or(0);
-        members.push((member.n.clone(), line_no, column));
-        lines.push(line);
-    }
-    lines.push(format!("{indent}}}"));
-    if !namespace.is_empty() {
-        lines.push("}".to_string());
-    }
-    lines.push(String::new());
-    (lines.join("\n"), members, class_line, class_col)
-}
-
-fn write_metadata_stub(ty: &MetadataType) -> Option<String> {
-    let dir = host::fs::plugin_dir().ok()?;
-    let safe: String = ty
-        .n
-        .chars()
-        .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
-        .collect();
-    let path = join(&dir, &format!("AvaloniaMetadata-{safe}.cs"));
-    let (text, _, _, _) = render_metadata_stub(ty);
-    let up_to_date = host::fs::read_file(&path).ok().as_deref() == Some(text.as_str());
-    if !up_to_date {
-        host::fs::write_file(&path, &text).ok()?;
-    }
-    Some(path)
 }
 
 fn csharp_diagnostics(doc: &EditorDocument) -> Vec<Diagnostic> {
@@ -3449,8 +3368,8 @@ impl DiagnosticsProvider for Main {
 
 impl Plugin for Main {
     fn activate(&mut self, ctx: &Context) -> Result<(), Error> {
-        self.ensure_metadata();
         self.preview_layout = load_preview_layout();
+        self.decompile_index = load_decompile_index();
         let enabled = preview_enabled();
         self.preview_disabled = !enabled;
         publish_preview_context(enabled);
@@ -4002,7 +3921,7 @@ namespace Demo.Views
     }
 
     #[test]
-    fn metadata_definition_opens_generated_avalonia_stub() {
+    fn decompiled_definition_uses_cache_and_queues_missing_symbols() {
         use openidea_plugin::mock::MockHost;
         let host = MockHost::install();
         host.add_file(
@@ -4026,24 +3945,52 @@ namespace Demo.Views
         let mut main = Main::default();
         let at = |needle: &str, extra: usize| text::position(&axaml, axaml.find(needle).unwrap() + extra);
 
+        // No decompiled cache yet: no location is returned and no metadata stub is
+        // generated; the request is queued for the background decompiler.
         let class = main.definition(&doc, at("<Button", 2));
-        assert_eq!(class.len(), 1, "Button should resolve to metadata source");
-        let class_path = &class[0].path;
-        let stub = openidea_plugin::host::fs::read_file(class_path).expect("generated stub file");
-        assert!(stub.contains("public class Button : Avalonia.Controls.ContentControl"));
-        assert_eq!(class[0].range.start.line, stub.lines().position(|l| l.contains("class Button")).unwrap() as u32);
+        assert!(class.is_empty(), "uncached clicks are answered asynchronously");
+        assert_eq!(main.pending_decompiles.len(), 1);
+        assert_eq!(main.pending_decompiles[0].key, "T|Button");
+
+        // Once the background decompiler has produced a file and cached the symbol,
+        // Go to Definition returns the decompiled location directly.
+        let dir = host::fs::plugin_dir().unwrap();
+        let path = join(&dir, "AvaloniaDecompiled-Avalonia.Controls.Button.cs");
+        let source = r#"using Avalonia.Controls;
+using Avalonia.Input;
+namespace Avalonia.Controls
+{
+    public class Button : ContentControl, ICommandSource
+    {
+        public static readonly StyledProperty<ICommand?> CommandProperty;
+        public ICommand? Command { get; set; }
+    }
+}
+"#;
+        host::fs::write_file(&path, source).unwrap();
+        let command_line = 7u32;
+        let command_line_text = source.lines().nth(command_line as usize).unwrap();
+        let command_col = (command_line_text.find(" Command {").unwrap() + 1) as u32;
+        main.decompile_index.insert(
+            "T|Button".into(),
+            CachedLocation { path: path.clone(), line: 4, col: 17, width: 6 },
+        );
+        let class = main.definition(&doc, at("<Button", 2));
+        assert_eq!(class.len(), 1, "Button should resolve to decompiled source");
+        assert_eq!(class[0].path, path);
+        assert_eq!(class[0].range.start.line, 4);
 
         let command = main.definition(&doc, at("Command=", 3));
-        assert_eq!(command.len(), 1, "Command attribute should resolve on Button metadata");
-        assert_eq!(command[0].path, *class_path);
-        let stub = openidea_plugin::host::fs::read_file(&command[0].path).unwrap();
-        let line = stub.lines().nth(command[0].range.start.line as usize).unwrap();
-        assert!(line.contains("Command"), "{line}");
-        assert!(line.contains("ICommand"), "{line}");
-
-        let window = main.definition(&doc, at("<Window", 2));
-        assert_eq!(window.len(), 1, "Window type should resolve");
-        assert!(openidea_plugin::host::fs::read_file(&window[0].path).unwrap().contains("class Window"));
+        assert!(command.is_empty(), "uncached member queues decompilation");
+        assert!(main.pending_decompiles.iter().any(|r| r.key == "M|Button|Command"));
+        main.decompile_index.insert(
+            "M|Button|Command".into(),
+            CachedLocation { path: path.clone(), line: command_line, col: command_col, width: 7 },
+        );
+        let command = main.definition(&doc, at("Command=", 3));
+        assert_eq!(command.len(), 1, "Command should resolve to decompiled source");
+        assert_eq!(command[0].range.start.line, command_line);
+        assert_eq!(command[0].range.start.character, command_col);
 
         // Applying the project preference writes .openidea/settings.toml once.
         let settings = apply_case_insensitive_completion(&host_project(&doc.path)).expect("settings update");

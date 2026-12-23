@@ -1,12 +1,24 @@
 # Avalonia UI for OpenIDEA
 
-[English](README.md) | 简体中文
+[English](README.md) | 简体中文 | [更新日志](CHANGELOG.md)
 
-一个 [OpenIDEA](https://openidea.sh) 的 [Avalonia](https://avaloniaui.net) 开发插件：用官方模板新建 Avalonia 项目，根据右键目录自动生成带命名空间的 `.axaml`/`.axaml.cs` 文件对，在编辑 `.axaml` 页面时**实时预览**，并提供轻量的 **CommunityToolkit.MVVM** 补全与行内校验——相当于 Rider 里 AvaloniaRider 预览器的 OpenIDEA 版本。
+一个 [OpenIDEA](https://openidea.sh) 的 [Avalonia](https://avaloniaui.net) 开发插件：用官方模板新建 Avalonia 项目，根据右键目录自动生成带命名空间的 `.axaml`/`.axaml.cs` 文件对，在编辑 `.axaml` 页面时**实时预览**，并提供 **AXAML 行内检查**、**属性值补全**以及轻量的 **CommunityToolkit.MVVM** 补全与行内校验——相当于 Rider 里 AvaloniaRider 预览器的 OpenIDEA 版本。
 
 - 插件 ID：`kingxf.avalonia`
 - 适用版本：OpenIDEA `0.1.62`（插件 API 1.25；清单要求 `^1.24`）
 - 当前状态：支持 Windows 10（22H2）/ Windows 11、Linux 和 macOS，要求 .NET SDK 10.0 或更新版本。预览桥接链路（`AvaloniaPreviewBridge` ↔ `Avalonia.Designer.HostApp`，含实时刷新、交互输入与 XAML 报错）已在 Windows 上用 .NET SDK 10.0、11.0 和 Avalonia 12.2.2 实测通过；插件包已通过 `openidea-plugin check`。在 IDE 内完整使用前，需要在 **Settings › Plugins** 里授权 `process:dotnet`。
+
+## 0.1.24 新版本亮点
+
+- **原生分栏预览回归**：预览重新显示在 AXAML 编辑器原生分栏中（移除 0.1.8–0.1.10 临时的 Web 标签页预览及 `Avalonia: Preview Layout…` 命令），直接使用 OpenIDEA 编辑器标题栏自带的 **仅编辑器 / 编辑器和预览 / 仅预览** 按钮切换。
+- **预览生命周期重构**：预览不再编译项目，只评估 MSBuild 属性；等待已有 Debug 构建产物、检测产物替换并自动重启，Windows 下使用输出隔离副本，错误按 AXAML 文件暂停并等待 **重试**；支持类库 AXAML 预览和设计期回退（依赖注入构造函数、无公开无参构造函数的 `Design.DataContext`）。
+- **AXAML 行内诊断**：XML 语法错误、常见 Avalonia 控件上不存在的属性/事件、无效的枚举/布尔/数字值，以及 Toolkit 命令绑定提示；消息支持英文和简体中文。
+- **AXAML 属性值补全**：引号内提示常见枚举和布尔值，不区分大小写。
+- **简体中文界面**与**性能/资源设置**（轮询、防抖、构建产物检查、空闲回收、渲染超时、ViewModel 扫描上限）。
+- **带 API 文档注释的跳转到定义**：反编译文件包含 XML 文档注释；`restore` 后即使没有构建产物，也能通过 NuGet `project.assets.json` 解析类型。
+- **可选宿主补丁**：让预览布局选择全局记忆（见 `host-patches/`）。
+
+完整的新功能、变更与升级提示见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -29,10 +41,10 @@
 ┌────────────────────────── OpenIDEA 窗口 ──────────────────────────┐
 │  .axaml 文本编辑器标签页（未保存的内容也会被预览）                 │
 │  右侧编辑器分组中的 "Avalonia Preview" 插件 Web 标签页            │
-│  （web/index.html，布局偏好全局记录在插件目录）                    │
+│  （web/index.html，预览嵌入当前 AXAML 编辑器）                     │
 │        │ 可见时每 ~70ms 发送 openidea.postMessage({"op":"poll"})   │
 │        ▼                                                          │
-│  Rust 插件 (WASM) —— 读取编辑器里的 .axaml、执行 dotnet build、管理进程 │
+│  Rust 插件（WASM）读取 AXAML 并复用编译产物                         │
 │        │ stdin: {"op":"update","xaml":...}                        │
 │        ▼                                                          │
 │  AvaloniaPreviewBridge.dll（内嵌在插件里，首次使用时释放到插件私有目录）│
@@ -48,27 +60,39 @@
 
 - OpenIDEA 的 Wasm 沙箱**没有原始 TCP socket**，所以由 .NET 桥接程序负责监听端口、说 BSON 协议；插件只通过 stdin/stdout 的 JSON 行与它通信。
 - 预览器通过 MSBuild 属性 `AvaloniaPreviewerNetCoreToolPath` 从项目自身解析，版本天然与项目一致，插件不需要额外分发预览器。
-- 页面可见时采用轮询（每 ~70ms 一次 `poll`），因为插件 API 1.x 是同步模型，没有后台线程主动调用 UI 的通道；轮询同时起到保活插件实例的作用，不可见时暂停轮询。
-- 预览是插件自己管理的 Web 标签页（`[[contributes.webTabs]]`）：插件根据当前聚焦的 `.axaml` 编辑器、**Enable live preview** 开关和保存的布局（插件目录下的 `preview-layout.txt`）打开、移动或关闭它；消息和画面通过 `post-tab-message` 发送，页面刚加载时用 `hello` 立即重发最新画面。
+- 页面可见时采用轮询（每 ~70ms 一次 `poll`），因为插件 API 1.x 是同步模型，没有后台线程主动调用 UI 的通道；轮询同时起到保活插件实例的作用，不可见时暂停轮询，空闲预览进程会按超时自动回收。
+- 预览使用 OpenIDEA 文档级 `[[contributes.customEditors]]` 分栏（匹配 `*.axaml`），并在原生 AXAML 编辑器工具栏显示 **Editor Only / Editor and Preview / Preview Only**；OpenIDEA 按编辑标签页记录该选择，可选宿主补丁可让 `kingxf.avalonia/preview` 的选择全局记忆，见 [host-patches/README.md](host-patches/README.md)。切换到另一个 AXAML 会复用同一个预览宿主直接渲染新页面，不会重新构建。
 - 预览是「无窗口」的：HostApp 把渲染结果以帧数据发回，不弹出任何窗口，也不依赖可见桌面。
 
 ## 功能
 
-- **预览标签页 + 全局布局记忆**：打开或聚焦任意 `.axaml` 文件时，自动在右侧编辑器分组打开 **Avalonia Preview** 插件标签页，未保存的 XAML 也会随输入刷新。预览工具栏提供 **Editor / Split / Preview** 三个按钮（也可运行 **Avalonia: Preview Layout…**），每次切换都会立即保存到插件目录：新标签、其它项目、新窗口、重启程序后都按最后一次布局显示。选择 **Editor** 会关闭预览标签页，右侧区域完全消失。
-- **当前文件标签**：预览工具栏会显示正在预览的 `.axaml` 文件名，鼠标悬停可看到完整路径。
-- **XAML 错误提示**：语法/类型错误直接显示在预览面板底部，保留上一帧画面并变暗；修正后自动恢复。
-- **预览开关**：在 **Settings › Plugins › Avalonia UI** 中关闭 **Enable live preview**，或运行 **Avalonia: Preview Settings…**，或点击预览工具栏的 **Settings**。关闭后会立即关闭预览标签页（右侧不再显示任何预览区域），停止所有预览器进程和 `dotnet build`，不显示预览或 XAML 报错；补全、诊断、Ctrl+左键跳转、新建文件、新建项目和 `axsg-lsp` 继续正常工作。重新打开开关后，聚焦一个 `.axaml` 文件或运行 **Avalonia: Preview Current XAML** 即可按保存的布局重新打开预览。
-- **可交互预览**：在预览中点击、拖动、滚轮、输入文字、输入法组合和键盘导航都会转发到 Avalonia 的远程输入管线（`PointerMoved/Pressed/Released`、`Scroll`、`Key`、`TextInput`），按钮、输入框、列表和命令的响应与程序实际运行时一致。点击预览区域即可获得键盘焦点，聚焦时画面外框会高亮。
-- **自动切换页面**：打开或切换到另一个 `.axaml` 标签页时，会立即渲染当前页面（包括在第二个项目窗口中），无需点击 **Restart**。后台或隐藏的预览页面不再轮询插件，不会把预览器从当前活动页面抢走。
-- **Restart**：预览工具栏里的 **Restart** 按钮，以及 **Avalonia: Restart Preview** 命令都会强制重新 `dotnet build` 并重启预览器（修改 C# 代码、资源或 NuGet 包后使用）。
-- **Avalonia: New Project…** 命令：在当前打开的文件夹里用官方 `dotnet new` 模板创建项目（`avalonia.mvvm` / `avalonia.app` / `avalonia.xplat`），并在新窗口打开。在 .NET 10 SDK 下会显式传入 `-f net10.0`（Avalonia 12 模板默认是 `net11.0`），保证生成的项目能用最低要求的 .NET 10 构建；更高版本 SDK 下沿用模板默认值。
-- **Avalonia 菜单**：在 Project 视图里右键，打开 **Avalonia** 子菜单即可使用所有 Avalonia 功能：**New User Control**、**New Window**、**Preview Current XAML**、**Preview Layout…**、**Restart Preview**、**Preview Settings…** 和 **New Project…**。
-- **成对生成视图文件**：选择 **Avalonia › New User Control** 或 **Avalonia › New Window**。插件会同时生成 `Name.axaml` 和 `Name.axaml.cs`，命名空间由最近的 `.csproj` 的 `RootNamespace` 加上文件夹路径推断，不需要手填，并会自动打开 XAML 文件。
+- **原生编辑器分栏预览**：仅 AXAML 文件提供预览；切换其他文件时预览不会另开或覆盖编辑器标签，切回时显示该 AXAML 自己的预览。最多保留最近 4 个项目窗口的会话，并按空闲超时回收预览进程。
+- **设计时回退**：示例 ViewModel 缺少公开无参构造函数时，插件只在预览副本中跳过匹配的 `Design.DataContext`，并在状态栏提示，不修改源文件或运行时 `DataContext`。使用依赖注入构造函数导致 `Stack underflow … newobj` 的视图，首次报错后点击 **重试** 会改用去掉 `x:Class` 与事件处理器属性的设计安全副本渲染。
+- **XAML 错误提示**：语法/类型错误显示在预览面板底部，保留上一帧并变暗；错误信息包含行列位置、预览进程 stderr 尾部，修复后点击 **Retry** 继续渲染，不会反复自动重启。
+- **AXAML 行内诊断**：编辑时用红色波浪线标记 XML 语法错误（`AVXAML100`）、约 40 个常见 Avalonia 控件上不存在的属性/事件（`AVXAML101`）、无效的枚举/布尔/数字/附加属性值（`AVXAML102`），以及 Toolkit 命令绑定问题（`AVXAML001`/`AVXAML002`）。无需保存、构建或开启预览，提示文字随界面语言切换。项目特有控件和绑定的完整检查由 `axsg-lsp` 和编译器提供。
+- **界面语言**：插件设置、预览控件、占位提示和 AXAML 诊断跟随 OpenIDEA 界面语言，支持简体中文和英文。Avalonia 设计器返回的原始异常详情会保留。
+- **渲染失败后手动重试**：XAML 解析/加载错误或预览宿主崩溃后，预览会按 `.axaml` 文件分别暂停，不会在后台循环重启，也不会影响其他页面；修复问题后点击预览工具栏的 **Retry**（或运行 **Avalonia: Restart Preview**）重试。切换到另一个 `.axaml` 页面仍会自动预览。
+- **仅在 AXAML 编辑时显示预览**：离开 AXAML 后停止宿主；空闲的隐藏预览进程也会自动释放，减少内存占用。
+- **类库预览**：AXAML 属于类库时，请打开同时包含该类库和一个直接引用它的 Avalonia 桌面启动项目的工作区。插件用桌面项目启动设计器，并加载类库的 AXAML；缺少或有多个候选启动项目时会给出明确提示。
+- **预览开关**：在 **Settings › Plugins › Avalonia UI** 中关闭 **Enable live preview** 会停止渲染、预览进程并清理缓存，不影响补全、诊断和跳转；原生面板仍保留并显示「预览已关闭」卡片和「打开预览设置」按钮。需要隐藏面板时选择原生编辑器的 **Editor Only**。
+- **可交互预览与缩放**：在预览中点击、拖动、滚轮、输入文字、输入法组合和键盘导航都会转发到 Avalonia 的远程输入管线（`PointerMoved/Pressed/Released`、`Scroll`、`Key`、`TextInput`），按钮、输入框、列表和命令的响应与程序实际运行时一致。点击预览区域即可获得键盘焦点，聚焦时画面外框会高亮；预览工具栏支持 **适应窗口 / 100%** 缩放切换。
+- **自动切换页面**：打开或切换到另一个 `.axaml` 标签页时，会复用同一个预览宿主立即渲染当前页面（包括在第二个项目窗口中），无需点击 **Restart**。后台或隐藏的预览页面不再轮询插件，不会把预览器从当前活动页面抢走；每个文件会缓存最后一帧，切回时先显示「上次预览」。
+- **避免 Debug DLL 占用**：Windows 预览器使用会话目录里的构建输出隔离副本，不锁住 Debug 构建需要替换的原 DLL。
+- **构建产物与重试**：预览和 **Retry** 都不会执行构建，只用 `dotnet msbuild -getProperty` 评估项目属性。没有 Debug 产物时显示「等待构建产物」占位提示，启动项目的 DLL、`.runtimeconfig.json` 和 `.deps.json` 就绪后自动开始渲染；检测到构建产物被替换时会用新产物重启预览。若编译绑定找不到成员，请检查绑定和 `x:DataType`；如果改了 C#，在 OpenIDEA 手动构建后点 **Retry**。
+- **性能参数**：在 **Settings › Plugins › Avalonia UI** 可调整 `preview.pollIntervalMs`（70）、`preview.backgroundPollIntervalMs`（750）、`preview.xamlDebounceMs`（180）、`preview.outputCheckIntervalMs`（700）、`preview.idleTimeoutSeconds`（5）、`preview.renderTimeoutSeconds`（30）和 `editor.scanFileLimit`（300）。OpenIDEA 的 500 ms 编辑器请求硬上限由宿主控制。大型项目补全慢时，可以先把扫描上限从 300 调到 100。
+- **保存时格式化 AXAML**：OpenIDEA 使用内置 AXAML 集成的 `axsg-lsp`。在 Settings 搜索并打开 **Actions on Save**，勾选 **Reformat code** 后点击 **Apply**。这是 IDE 的通用开关，也可能格式化其他已配置格式化器的语言；插件不会替你更改全局设置。
+- **Avalonia: New Project…** 命令：先选择模板（`avalonia.mvvm` / `avalonia.app` / `avalonia.xplat`）并输入项目名，在当前打开的文件夹里用官方 `dotnet new` 创建项目（缺少 `Avalonia.Templates` 时自动安装），并在新窗口打开。在 .NET 10 SDK 下会显式传入 `-f net10.0`（Avalonia 12 模板默认是 `net11.0`），保证生成的项目能用最低要求的 .NET 10 构建；更高版本 SDK 下沿用模板默认值。
+- **Avalonia 菜单**：在 Project 视图里右键，打开 **Avalonia** 子菜单即可使用 **New User Control**、**New Window**、**Preview Current XAML**、**Restart Preview**、**Preview Settings…** 和 **New Project…**。
+- **成对生成视图文件**：选择 **Avalonia › New User Control** 或 **Avalonia › New Window**，按提示输入类名后，插件会同时生成 `Name.axaml` 和 `Name.axaml.cs`，命名空间由最近的 `.csproj` 的 `RootNamespace` 加上文件夹路径推断，不需要手填，并会自动打开 XAML 文件。
 - **新建文件模板**：插件向「添加 › 文件」贡献 5 个单文件模板（Templated Control、Resource Dictionary、Styles、Converter、Multi Converter）；C# 模板会根据最近的 `.csproj` 自动推断命名空间。
 - **自动安装 XAML 语言服务器**：启动时检查 `XamlToCSharpGenerator.LanguageServer.Tool`，缺失时执行 `dotnet tool install --global … --prerelease`，完成后提示重启 OpenIDEA 以发现 `axsg-lsp`。
 - **CommunityToolkit.MVVM 辅助**：在 C# 和 `.axaml` 中输入 `[` 可补全 `[ObservableProperty]`、`[RelayCommand]` 和依赖属性；在 `nameof(...)` 或实现部分方法时，会提示生成的属性/命令名（`Name`、`SaveCommand`、`SaveCancelCommand`）、`OnNameChanged` 钩子，以及 `NotifyCanExecuteChanged()`、`Cancel()`、`ExecuteAsync()` 等扩展方法。行内诊断会提示缺少 `using`、ViewModel 不是 `partial`、字段名不规范、`CanExecute`/`NotifyCanExecuteChangedFor` 目标不存在，以及 `Command="{Binding Save}"` 应改为 `SaveCommand` 等绑定问题。
 - **`.axaml` 和 C# 补全不区分大小写**：插件激活时会在 Avalonia 项目的 `.openidea/settings.toml` 中写入 `[editor.completion] matchCase = false`（保留已有注释和其他键）。OpenIDEA 会立即生效，因此 Roslyn、`axsg-lsp` 和本插件的提示都不区分大小写：输入 `open` 提示 `OpenWebUrlCommand`，输入 `but` 提示 `Button`，C# 中输入 `string` 也会提示 `String`。
-- **`.axaml` 中 Ctrl+左键跳转（纯反编译，无签名存根）**：在绑定成员（生成的或手写的 ViewModel 属性/命令）、事件处理器、`x:Class`/`x:DataType` 类型、`StaticResource`/`x:Name` 引用上按 Ctrl+左键，会跳转到对应的 C# 声明。Avalonia 控件标签和属性（`Button`、`Command`、`Click`、`Grid.Row` 等）完全走 Rider 风格的反编译跳转：用 ILSpy 的 `ICSharpCode.Decompiler` 从项目构建输出里的程序集解析类型/成员、反编译声明类型并打开对应成员位置，再把位置缓存到插件目录，后续点击立即跳转。不再生成插件自解析的元数据存根；需要项目已经有构建输出（`bin/Debug/<tfm>` 或 `bin/Release/<tfm>`）。
+- **AXAML 属性值补全**：在属性值引号内触发「基本补全」（通常是 `Ctrl+Space`）即可选择常见枚举和布尔值：`HorizontalAlignment`、`VerticalAlignment`、`Orientation`、`DockPanel.Dock`、`FlowDirection`、`ScrollBarVisibility`、`TextAlignment`、`TextWrapping`、`Stretch`、`StretchDirection`、`WindowState`、常见布尔属性、附加属性以及 `x:CompileBindings`。匹配不区分大小写（输入 `cen` 可插入 `Center`），替换整个值并保留引号；不会干扰绑定、标记扩展、注释和文本内容，也无需构建项目。OpenIDEA 0.1.62 不会在 AXAML 输入引号时自动弹出补全。
+- **反编译源码的 API 说明**：反编译文件名为 `AvaloniaDecompiled-docs-<类型>.cs`，目标程序集带有 XML 文档时会保留文档注释；旧版无注释的缓存会被自动丢弃并在下次跳转时重新生成。失败信息会写入插件数据目录的 `decompile-trace.log` 并弹出通知。
+- **`.axaml` 中 Ctrl+左键跳转（纯反编译，无签名存根）**：在绑定成员（生成的或手写的 ViewModel 属性/命令）、事件处理器、`x:Class`/`x:DataType` 类型、`StaticResource`/`x:Name` 引用上按 Ctrl+左键，会跳转到对应的 C# 声明。Avalonia 控件标签和属性（`Button`、`Command`、`Click`、`Grid.Row` 等）完全走 Rider 风格的反编译跳转：点击后先解析标签/属性并排队，再用 ILSpy 的 `ICSharpCode.Decompiler` 从项目构建输出（或 `restore` 后 `obj/project.assets.json` 中记录的 NuGet 包目录）解析类型/成员、反编译声明类型并打开对应成员位置，最后把位置缓存到插件目录，后续点击立即跳转。不再生成插件自解析的元数据存根。
+- **可选的全局布局记忆**：`host-patches/openidea-v0.1.62-avalonia-layout.patch` 可在自行构建的 OpenIDEA v0.1.62 上把 `kingxf.avalonia/preview` 的 Editor Only / Split / Preview Only 选择全局记忆；不打补丁时由 OpenIDEA 按编辑器标签页记录。详见 [host-patches/README.md](host-patches/README.md)。
+- **Schema 工具**：`scripts/export-axaml-schema.ps1` 可从 Avalonia 构建输出目录重新导出 `plugin/src/axaml-schema.json`（行内诊断使用的控件 schema）。
 - 界面跟随 IDE 的明暗主题（使用 `--openidea-*` CSS 变量）。
 
 ## 环境要求
@@ -83,7 +107,7 @@
 
 ### 方式 A — 安装打包好的 `.oiplugin`
 
-先构建安装包（见[从源码构建](#从源码构建)），然后在 OpenIDEA 打开 **Settings › Plugins › 齿轮菜单 › Install Plugin from Package File…**，选择 `dist/kingxf.avalonia-0.1.10.oiplugin`（未签名包会弹出确认提示）。
+先构建安装包（见[从源码构建](#从源码构建)），然后在 OpenIDEA 打开 **Settings › Plugins › 齿轮菜单 › Install Plugin from Package File…**，选择 `dist/kingxf.avalonia-0.1.24.oiplugin`（未签名包会弹出确认提示）。
 
 ### 方式 B — 链接源码目录（开发用）
 
@@ -101,10 +125,10 @@ openidea-plugin link
 | `project.read` | 低 | 找到 `.axaml` 所属的 `.csproj`、项目根目录、新建项目时定位工作目录、读取 ViewModel 文件用于 MVVM 补全与校验，并推断新建视图文件的命名空间 |
 | `project.write` | 高 | 在 Project 视图新建 User Control / Window 时创建成对的 `.axaml` 和 `.axaml.cs` 文件 |
 | `editor.read` | 低 | 读取当前 `.axaml`/C# 文档（含未保存内容），用于预览和编辑器辅助 |
-| `process:dotnet` | 高 | 运行 `dotnet build`、`dotnet new`、Avalonia 设计器预览器，并自动安装 `axsg-lsp` |
-| `events` | 低 | 跟随聚焦/打开的 `.axaml` 编辑器以打开和更新预览标签页，并响应 **Enable live preview** 设置变化 |
+| `process:dotnet` | 高 | 读取 MSBuild 项目属性，运行 `dotnet new`、Avalonia 设计器预览器，并自动安装 `axsg-lsp` |
+| `events` | 低 | 响应预览开关变化并清理空闲预览进程 |
 
-OpenIDEA 只在安装插件包或允许链接的开发副本时询问一次这些权限。授权会被记住：后续更新只要能力列表没有新增，就会沿用授权而不再弹窗；链接的开发副本原地重新构建、重新加载也会保留按文件夹记录的授权。未来版本新增能力时（本版本新增了 `events`，OpenIDEA 会请求一次授权），或解析到的 `dotnet` 可执行文件发生变化时，会再次请求授权——`process:dotnet` 会被解析为 `PATH` 上 `dotnet` 的绝对路径并按内容哈希固定。插件清单无法给自己授权，因此 OpenIDEA 始终会对 `process:dotnet`、`project.write` 这类高风险能力请求用户明确同意。
+OpenIDEA 只在安装插件包或允许链接的开发副本时询问一次这些权限。授权会被记住：后续更新只要能力列表没有新增，就会沿用授权而不再弹窗；链接的开发副本原地重新构建、重新加载也会保留按文件夹记录的授权。自 0.1.8 起能力列表为 `project.read`、`project.write`、`editor.read`、`process:dotnet` 和 `events`，0.1.24 没有新增能力，升级会沿用已有授权。未来版本新增能力时，或解析到的 `dotnet` 可执行文件发生变化时会再次请求授权——`process:dotnet` 会被解析为 `PATH` 上 `dotnet` 的绝对路径并按内容哈希固定。插件清单无法给自己授权，因此 OpenIDEA 始终会对 `process:dotnet`、`project.write` 这类高风险能力请求用户明确同意。
 
 ## 使用
 
@@ -112,8 +136,19 @@ OpenIDEA 只在安装插件包或允许链接的开发副本时询问一次这�
 
 1. 用 OpenIDEA 打开 Avalonia 项目文件夹（确保 `dotnet restore` 能成功，或先构建一次）。
 2. 打开任意 `.axaml` 文件——预览会自动出现在代码旁边。
-3. 首次打开会执行 `dotnet build`（几秒到几十秒），随后启动预览器并显示画面；之后编辑 XAML 会自动刷新。
-4. 用预览工具栏的 **Editor / Split / Preview** 按钮（或 **Avalonia: Preview Layout…**）关闭预览标签页、保持右侧分栏或在编辑器分组中显示预览；选择会被全局记住。点 **Editor** 关闭标签页后，可用 **Avalonia: Preview Current XAML** 或 **Avalonia: Preview Layout…** 再次打开；关闭 **Enable live preview** 开关也会关闭预览标签页并停止预览器。
+3. 已有 Debug 编译产物时直接渲染；没有时会显示「等待构建产物」占位提示，在 OpenIDEA 手动构建启动项目后自动开始渲染。当前 AXAML 的未保存改动会直接发给预览器，无需重新构建；检测到构建产物被替换时会用新产物重启预览。
+4. 用 AXAML 编辑器原生工具栏的 **Editor Only / Editor and Preview / Preview Only** 切换显示。该选择按编辑器标签页保存；切换 AXAML 文件会复用同一个预览宿主渲染新页面，不会关闭或另开预览标签。
+
+### 让布局选择全局记忆（可选宿主补丁）
+
+原版 OpenIDEA 0.1.62 按编辑器标签页保存原生三态布局，在一个 `.axaml` 上选择 **仅编辑器** 不会改变新标签页的默认布局。如需全局记忆，请对自行维护的 OpenIDEA v0.1.62 源码应用可选补丁，详见 [host-patches/README.md](host-patches/README.md)：
+
+```bash
+git apply --check host-patches/openidea-v0.1.62-avalonia-layout.patch
+git apply host-patches/openidea-v0.1.62-avalonia-layout.patch
+```
+
+补丁只改变 `kingxf.avalonia/preview` 的默认布局；单个标签页的显式选择仍优先，其他自定义编辑器不受影响。
 
 ### 获取 MVVM 补全与行内检查
 
@@ -137,10 +172,11 @@ public partial class MainViewModel : ObservableObject
 ### 常见问题
 
 - **完全没有预览 / 提示 "plugin is waiting for your permission"**：链接或安装插件后，打开 **Settings › Plugins › Avalonia UI › Review Permissions…** 点 **Allow**，然后重新加载窗口。能力未授权前插件代码（包括预览）不会运行。
-- **提示 "No .csproj file contains …"**：请把包含 Avalonia `.csproj` 的文件夹作为项目根目录打开，而不是上层未索引到它的目录。
+- **预览找不到 `.csproj`**：插件从 AXAML 所在目录向上查找到工作区根目录。请确保打开的工作区同时包含该 AXAML 和它所属的 `.csproj`；若仍找不到，可以直接打开包含 `.csproj` 的目录（类库还需包含引用它的桌面启动项目）。
 - **提示 "does not look like an Avalonia project"**：请引用 `Avalonia` NuGet 包并还原项目；预览器路径来自该包的 MSBuild 属性。
-- **提示 `Error during IL verification: Stack underflow at 0000: newobj`**：该页面的 `x:Class` 类型没有无参构造函数（依赖注入创建的视图常见这种情况）。Avalonia 运行时 XAML 编译器需要无参构造函数。桥接程序会自动去掉 `x:Class` 和事件处理器属性后重试，页面仍能渲染，但回退模式下不会执行后台代码；也可以自行给视图加一个设计期无参构造函数。
-- **`.axaml` 里补全 / 跳转仍有缺失**：控件、属性等 XAML 元数据由外部 `axsg-lsp` 语言服务器提供，插件会在启动时有 `dotnet` 的情况下自动安装；如果安装失败，请执行 `dotnet tool install --global XamlToCSharpGenerator.LanguageServer.Tool --prerelease`，重启 OpenIDEA，并确认项目可信且已还原。绑定到 ViewModel 成员（包括 `[ObservableProperty]`/`[RelayCommand]` 生成的成员）、事件处理器、`x:Class`/`x:DataType` 类型以及 `StaticResource`/`x:Name` 引用由本插件直接解析。控件标签和属性（如 `Button`、`Command`、`Grid.Row`）会从项目构建出的程序集反编译到插件私有目录的 `AvaloniaDecompiled-*.cs`（位置缓存在 `decompile-index.json`），首次点击某个类型需要等待后台反编译，之后立即跳转。插件还会在项目的 `.openidea/settings.toml` 中写入 `[editor.completion] matchCase = false`，让所有来源的补全都不区分大小写；如需恢复区分大小写，可在设置中改回。
+- **提示 `Error during IL verification: Stack underflow at 0000: newobj`**：该页面的 `x:Class` 类型没有无参构造函数（依赖注入创建的视图常见这种情况），Avalonia 运行时 XAML 编译器需要无参构造函数。首次报错后点击 **重试**，桥接程序会用去掉 `x:Class` 和事件处理器属性的设计安全副本重试，页面仍能渲染，但回退模式下不会执行后台代码；也可以自行给视图加一个设计期无参构造函数。
+- **状态栏提示 `Live · Design.DataContext skipped…`**：该设计期数据上下文的类型没有公开无参构造函数，预览只在预览副本中省略该元素；源文件和运行时 `DataContext` 不受影响。需要显示示例数据时，请提供带无参构造函数的设计期 ViewModel。
+- **`.axaml` 里补全 / 跳转仍有缺失**：控件、属性等 XAML 元数据由外部 `axsg-lsp` 语言服务器提供，插件会在启动时有 `dotnet` 的情况下自动安装；如果安装失败，请执行 `dotnet tool install --global XamlToCSharpGenerator.LanguageServer.Tool --prerelease`，重启 OpenIDEA，并确认项目可信且已还原。绑定到 ViewModel 成员（包括 `[ObservableProperty]`/`[RelayCommand]` 生成的成员）、事件处理器、`x:Class`/`x:DataType` 类型以及 `StaticResource`/`x:Name` 引用由本插件直接解析。控件标签和属性（如 `Button`、`Command`、`Grid.Row`）会反编译到插件私有目录的 `AvaloniaDecompiled-docs-*.cs`（位置缓存在 `decompile-index.json`），解析来源为项目构建产物或 `restore` 后 `obj/project.assets.json` 中记录的 NuGet 包；首次点击某个类型需要等待后台反编译，之后立即跳转。插件还会在项目的 `.openidea/settings.toml` 中写入 `[editor.completion] matchCase = false`，让所有来源的补全都不区分大小写；如需恢复区分大小写，可在设置中改回。跳转失败时，插件数据目录里的 `decompile-trace.log` 会记录反编译步骤。
 
 ### 新建视图文件
 
@@ -148,7 +184,7 @@ public partial class MainViewModel : ObservableObject
 2. 选择 **Avalonia › New User Control** 或 **Avalonia › New Window**。
 3. 只需输入类名（例如 `LoginView`）。插件会在该文件夹生成 `LoginView.axaml` 和 `LoginView.axaml.cs`，命名空间由最近的 `.csproj` 的 `RootNamespace` 加上相对文件夹路径推断，随后打开 XAML 文件。
 
-> 本版本新增了 `project.write` 能力（用于成对生成 `.axaml`/`.axaml.cs`），因此安装此版本后 OpenIDEA 会再询问一次，点击 **Allow** 即可；以后同能力列表的更新会沿用这次授权，不再重复询问。
+> 成对文件使用 `project.write` 能力创建；该能力已包含在插件能力列表中（安装或链接时授权过），执行这些命令时不会再次弹窗。
 
 ### 新建项目
 
@@ -182,7 +218,7 @@ openidea-plugin build          # 等价于 cargo build --release --target wasm32
 # 或者：cargo build --release --target wasm32-wasip2
 
 # 3. 打安装包（未签名）
-openidea-plugin pack --out ../dist/kingxf.avalonia-0.1.10.oiplugin
+openidea-plugin pack --out ../dist/kingxf.avalonia-0.1.24.oiplugin
 ```
 
 需要发布新版本时，在仓库根目录运行：
@@ -205,18 +241,19 @@ cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.62 i
 
 ## 发布到 OpenIDEA 插件市场
 
-1. 插件 ID 为 `kingxf.avalonia`，发布者前缀 `kingxf` 必须与签名时使用的发布者一致。
-2. 生成发布者密钥（只做一次，妥善保管）：
+插件 ID 为 `kingxf.avalonia`，发布者 `kingxf` 已在 [l0ng-ai/openidea-plugins](https://github.com/l0ng-ai/openidea-plugins) 注册（`publishers/kingxf.toml` 保存公钥，已在 PR #975 合并）。发布新版本的步骤：
+
+1. 发布者密钥只生成一次并妥善保管（本仓库根目录已有 `kingxf.key`）：
    ```bash
    openidea-plugin keygen kingxf.key
    ```
-3. 自动升版本、构建并签名打包（在仓库根目录运行，`kingxf.key` 放在仓库根目录）：
+2. 自动升版本、构建并签名打包（在仓库根目录运行，`kingxf.key` 放在仓库根目录）：
    ```bash
    scripts/release.sh --key ../kingxf.key --publisher kingxf
    ```
    脚本会自动把补丁版本号加 1，并输出 `dist/kingxf.avalonia-<新版本>.oiplugin`。
-4. 把 `.oiplugin` 上传到本仓库的 GitHub Release，并记下 SHA-256。
-5. 向 [l0ng-ai/openidea-plugins](https://github.com/l0ng-ai/openidea-plugins) 提 PR：新增 `publishers/kingxf.toml`（填公钥）和 `plugins/kingxf.avalonia.toml`（填仓库地址、版本、包下载地址、sha256）。CI 校验通过后，约一小时内同步到 IDE 的默认市场。
+3. 把 `.oiplugin` 上传到本仓库的 GitHub Release，并记下 SHA-256。
+4. 向 [l0ng-ai/openidea-plugins](https://github.com/l0ng-ai/openidea-plugins) 提 PR：在 `plugins/kingxf.avalonia.toml` 末尾追加新的 `[[versions]]`（版本号、包下载地址、sha256）。CI 校验通过后，约一小时内同步到 IDE 的默认市场。
 
 
 ## 仓库结构
@@ -224,37 +261,43 @@ cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.62 i
 ```
 AvaloniaOpenIDEA/
 ├─ plugin/                     # OpenIDEA 插件（Rust → wasm32-wasip2）
-│  ├─ plugin.toml              # 清单：ID、权限、命令、设置、Web 标签页
+│  ├─ plugin.toml              # 清单：ID、权限、命令、设置、自定义编辑器
 │  ├─ Cargo.toml / Cargo.lock
-│  ├─ src/lib.rs               # 插件逻辑（预览会话、轮询、项目脚手架、MVVM 提供器、定义跳转）
+│  ├─ src/lib.rs               # 插件逻辑（预览生命周期、项目脚手架、MVVM 提供器、定义跳转）
+│  ├─ src/axaml_diagnostics.rs # AXAML 行内诊断（AVXAML100/101/102）
+│  ├─ src/axaml-schema.json    # 内嵌的控件/属性/取值 schema（供行内诊断使用）
+│  ├─ src/xaml_values.rs       # 属性值补全（常见枚举与布尔值）
 │  ├─ web/index.html           # 预览面板页面（单文件，无外部依赖）
+│  ├─ locales/zh-CN.json       # 设置与命令的简体中文文案
 │  ├─ icons/avalonia.svg
 │  ├─ bridge-bin/              # 编译好的 .NET 桥接程序（会被打进 wasm）
 │  ├─ decompiler-bin/          # 编译好的类型反编译辅助程序（ICSharpCode.Decompiler，会被打进 wasm）
 │  └─ dist/plugin.wasm         # 构建出的组件
 ├─ bridge/                     # 桥接程序源码（C# / .NET 10，Avalonia.Remote.Protocol 12.2.2）
 │  ├─ AvaloniaPreviewBridge.csproj
-│  └─ Program.cs               # BSON 握手、PNG 编码、JSON 行 stdio 协议
+│  └─ Program.cs               # BSON 握手、PNG 编码、JSON 行 stdio 协议、设计期回退
 ├─ sdk/openidea-plugin/        # 从 OpenIDEA v0.1.62 复制的 Rust 插件 SDK（Apache-2.0）
 ├─ scripts/release.sh          # 版本号加 1 + 测试 + 构建 + 打包
-├─ tools/AvaloniaDecompiler/             # 用于「跳转到反编译源码」的 ICSharpCode.Decompiler 辅助程序
+├─ scripts/export-axaml-schema.ps1 # 从 Avalonia 输出目录重新导出 plugin/src/axaml-schema.json
+├─ tools/AvaloniaDecompiler/   # 用于「跳转到反编译源码」的 ICSharpCode.Decompiler 辅助程序
+├─ host-patches/               # 可选的 OpenIDEA v0.1.62 全局布局记忆补丁
+├─ CHANGELOG.md                # 中英文更新日志
 ├─ README.md                   # English
 └─ README.zh-CN.md             # 简体中文
 ```
 
 ## 已知限制
 
-- 需要 **.NET SDK 10.0+**（`PATH` 上有 `dotnet`，内置桥接程序需要 .NET 10 运行时），且项目能正常构建。
+- 需要 **.NET SDK 10.0+**（`PATH` 上有 `dotnet`，内置桥接程序需要 .NET 10 运行时），且 Avalonia 项目已完成还原；实时预览需要 Debug 构建产物，跳转到定义只需 `restore` 后即可通过 `obj/project.assets.json` 中的 NuGet 包解析类型。
 - **跨平台**：支持 Windows 10（22H2）/ Windows 11、Linux 和 macOS。来自 MSBuild 的路径会统一转换成 Unix 分隔符；启动 HostApp 时直接使用当前 `dotnet` 可执行文件的绝对路径，不依赖图形界面进程的 `PATH`；Unix 下对控制台编码设置做了保护。当前已在 Windows 上用 .NET SDK 10.0、11.0 实测；Linux/macOS 使用同一份平台无关的桥接程序与 Avalonia 跨平台的 `Avalonia.Designer.HostApp`。
 - **已用 Avalonia 12.2.2 实测。** 桥接程序引用 `Avalonia.Remote.Protocol 12.2.2`；Avalonia 11.x 协议大体相同但未验证，如果旧版本握手失败，把 `bridge/AvaloniaPreviewBridge.csproj` 里的 `Avalonia.Remote.Protocol` 版本改成与项目一致后重新发布桥接程序即可。
 - 预览视口由 HostApp 按 XAML 的 `d:DesignWidth` / `d:DesignHeight` 或默认 800×450 决定，不支持拖动改尺寸，只有 Fit / 100% 缩放切换。
 - 使用设计期回退（视图只有带依赖注入参数的构造函数）时，不会执行后台代码的构造函数和事件处理器；绑定仍然有效，但事件不会在预览里触发。
-- 预览标签页会自动为所有 `.axaml` 文件打开，包括同一目录下的非 Avalonia XAML 文件；这类文件会显示「找不到所属 Avalonia `.csproj`」的错误。AvaloniaRider 的主题切换、可运行程序集选择、Debug 预览器等功能尚未实现。
-- **Preview Only** 会把预览标签页打开并聚焦在活动编辑器分组中；文本编辑器标签仍作为同组标签保留（OpenIDEA 没有隐藏编辑器标签的插件 API）。
-- 预览标签页依赖 OpenIDEA 的 `editor-focused` / `file-opened` 事件跟随当前 `.axaml`。如果插件/宿主重载后没有预览，点击一下 `.axaml` 标签或运行 **Avalonia: Preview Current XAML** 即可打开。
-- 修改 C# 代码后需点 **Restart**（或运行 **Avalonia: Restart Preview**）重新构建；纯 XAML 修改无需重启。
+- 原版 OpenIDEA 的原生布局按标签记录，「仅编辑器」不会改变新标签的默认模式；如需继承最近模式，参见 `host-patches/README.md`。
+- 带有类型的设计时 ViewModel 如果无法实例化，预览会回退到不含该设计时数据的页面。需要显示实际示例数据时，可使用具有公开无参构造函数的专用 design-time ViewModel；运行时 `DataContext` 不受影响。
+- AXAML 行内诊断使用内嵌的约 40 个常见 Avalonia 控件 schema；自定义控件、自定义附加属性和项目类型由 `axsg-lsp` 与编译器检查，不在内置检查范围内。
+- 未保存的 AXAML 编辑直接发给设计器。修改 C#、编译资源或依赖仍需生成新的程序集；预览会检测当前 Debug 产物的变化。
 - MVVM 补全与校验是快速文本扫描，不是完整语义分析。它理解当前文档以及常见 ViewModel 文件里的 `[ObservableProperty]` / `[RelayCommand]` 惯例，但无法解析其他 `partial` 文件里任意生成的成员或复杂表达式；最终结果仍以 Roslyn 和 `axsg-lsp` 为准。
-- 首次预览时的 `dotnet build` 在一次插件调用里同步执行，受 60 秒任务时限约束；特别大的项目首次还原可能超时，先在终端里 `dotnet build` 一次即可。
 
 ## 许可与致谢
 

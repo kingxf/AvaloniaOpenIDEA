@@ -54,11 +54,7 @@
   button:active { transform: translateY(1px); }
   button:disabled { opacity: .45; cursor: default; pointer-events: none; }
   button.primary { border-color: var(--accent); color: var(--accent); }
-  .layout-switch { display: flex; flex: 0 0 auto; }
-  .layout-switch button { border-radius: 0; margin-left: -1px; padding: 3px 7px; }
-  .layout-switch button:first-child { border-radius: 4px 0 0 4px; margin-left: 0; }
-  .layout-switch button:last-child { border-radius: 0 4px 4px 0; }
-  .layout-switch button.active { background: var(--bg-hover); color: var(--accent); border-color: var(--accent); position: relative; z-index: 1; }
+  .status-dot.warning { background: var(--warning); }
   .stage {
     position: relative; flex: 1 1 auto; min-height: 0;
     display: flex; overflow: auto; padding: 12px;
@@ -131,14 +127,9 @@
     <span class="spinner" id="spinner"></span>
     <span id="file" title=""></span>
     <span id="status">Starting…</span>
-    <div class="layout-switch" id="layoutSwitch" role="group" aria-label="Preview layout">
-      <button type="button" data-layout="editor" title="Editor Only — close the preview tab">Editor</button>
-      <button type="button" data-layout="split" title="Editor and Preview — preview beside the editor">Split</button>
-      <button type="button" data-layout="preview" title="Preview Only — show the preview in the editor group">Preview</button>
-    </div>
     <button id="settings" title="Open the Avalonia preview settings">Settings</button>
     <button id="zoom" title="Toggle between fit-to-window and actual size">100%</button>
-    <button id="restart" class="primary" title="Rebuild the project and restart the previewer">Restart</button>
+    <button id="restart" class="primary" title="Restart the previewer using the existing build">Restart</button>
   </div>
   <div class="stage" id="stage">
     <div class="frame-wrap" id="frameWrap">
@@ -149,9 +140,9 @@
       <span id="empty-text">Open an <code>.axaml</code> file in the editor. The preview updates as you type.</span>
     </div>
     <div class="disabled" id="disabled">
-      <strong>Preview is disabled</strong>
-      <p>Live preview is turned off, so no previewer runs and no preview errors appear. Other Avalonia features — completion, diagnostics, Go to Definition, new files and new projects — keep working.</p>
-      <p>Turn it back on in <b>Settings › Plugins › Avalonia UI</b> → <b>Enable live preview</b>.</p>
+      <strong id="disabled-title">Preview is disabled</strong>
+      <p id="disabled-description">Live preview is off. Completion, diagnostics and navigation are still available.</p>
+      <p id="disabled-help">Enable it again under Settings › Plugins › Avalonia UI.</p>
       <button id="open-settings" class="primary">Open Preview Settings</button>
     </div>
     <div id="error">
@@ -165,6 +156,7 @@
 <script>
 (function () {
   var api = window.openidea;
+  var client = Date.now().toString(36) + Math.random().toString(36).slice(2);
   var frame = document.getElementById("frame");
   var frameWrap = document.getElementById("frameWrap");
   var empty = document.getElementById("empty");
@@ -185,15 +177,37 @@
   var sink = document.getElementById("keysink");
   var stage = document.getElementById("stage");
 
-  var POLL_MS = 70;
+  var pollMs = 70;
+  var idlePollMs = 750;
   var pollTimer = null;
   var pollInFlight = false;
   var pollFallback = null;
-  var visible = true;
+  var visible = !window.IntersectionObserver;
+  var inViewport = visible;
+  var needsSnapshot = true;
+  var waitingForBuild = false;
+  var requestPending = false;
   var actualSize = false;
   var previewDisabled = false;
-  var layoutButtons = document.querySelectorAll("#layoutSwitch button");
-  var currentLayout = "split";
+  var previewFailed = false;
+  var chinese = false;
+
+  function tr(english, translated) { return chinese ? translated : english; }
+
+  function updateToolbar() {
+    settingsBtn.textContent = tr("Settings", "设置");
+    settingsBtn.title = tr("Open the Avalonia preview settings", "打开 Avalonia 预览设置");
+    openSettingsBtn.textContent = tr("Open Preview Settings", "打开预览设置");
+    restartBtn.textContent = previewFailed ? tr("Retry", "重试") : tr("Restart", "重新启动");
+    restartBtn.title = tr("Restart the previewer using the existing build", "使用已有构建产物重新启动预览");
+    zoomBtn.textContent = actualSize ? tr("Fit", "适应窗口") : "100%";
+    zoomBtn.title = actualSize ? tr("Fit the page to the preview pane", "缩放至适合预览面板") : tr("Show the page at actual size", "按实际大小显示");
+    frame.alt = tr("Avalonia preview", "Avalonia 预览");
+    sink.setAttribute("aria-label", tr("Preview keyboard input", "预览键盘输入"));
+    document.getElementById("disabled-title").textContent = tr("Preview is disabled", "预览已关闭");
+    document.getElementById("disabled-description").textContent = tr("Live preview is off. Completion, diagnostics and navigation are still available.", "实时预览已关闭。补全、诊断和跳转仍可使用。");
+    document.getElementById("disabled-help").textContent = tr("Enable it again under Settings › Plugins › Avalonia UI.", "可在「设置 › 插件 › Avalonia 界面开发」中重新启用。");
+  }
 
   // Last rendered picture: the frame pixels are the viewport size in layout
   // units (96 DPI), so pointer coordinates map through the CSS box size.
@@ -202,6 +216,7 @@
   var hasFrame = false;
 
   function send(obj) {
+    obj.client = client;
     try { api.postMessage(JSON.stringify(obj)); } catch (e) { /* view is going away */ }
   }
 
@@ -212,14 +227,10 @@
     spinner.className = "spinner" + (kind === "busy" ? " on" : "");
   }
 
-  function renderLayout(mode) {
-    if (mode !== "editor" && mode !== "split" && mode !== "preview") return;
-    currentLayout = mode;
-    for (var i = 0; i < layoutButtons.length; i++) {
-      var b = layoutButtons[i];
-      if (b.getAttribute("data-layout") === mode) b.classList.add("active");
-      else b.classList.remove("active");
-    }
+  function setLiveStatus(skipped) {
+    if (skipped) setStatus(tr("Live · Design.DataContext skipped: no public parameterless constructor", "实时 · 已跳过缺少公开无参构造函数的 Design.DataContext"), "warning");
+    else if (hasFrame) setStatus(tr("Live", "实时") + " · " + frameW + "×" + frameH + tr(" · click to interact", " · 点击交互"), "ok");
+    else setStatus(tr("Rendered", "已渲染"), "ok");
   }
 
   function schedulePoll(delay) {
@@ -231,16 +242,15 @@
   // While the preview is switched off the page stays mounted and polls slowly,
   // so turning the setting back on resumes the preview without reopening it.
   function pollInterval() {
-    return previewDisabled ? 500 : POLL_MS;
+    return previewDisabled || waitingForBuild || previewFailed ? idlePollMs : pollMs;
   }
 
   function poll() {
     if (pollInFlight || !visible) return;
     pollInFlight = true;
-    send({ op: "poll" });
+    send({ op: "poll", snapshot: needsSnapshot });
     clearTimeout(pollFallback);
     pollFallback = setTimeout(function () {
-      // The plugin did not answer in time (busy building, or view just moved).
       pollInFlight = false;
       schedulePoll(40);
     }, 1500);
@@ -251,21 +261,22 @@
     frameWrap.classList.remove("dim");
   }
 
-  function showError(message, line, position) {
+  function showError(message, line, position, stage) {
     var where = "";
     if (line !== null && line !== undefined) {
-      where = " (line " + line + (position !== null && position !== undefined ? ", position " + position : "") + ")";
+      where = tr(" (line ", "（行 ") + line + (position !== null && position !== undefined ? tr(", position ", "，列 ") + position : "") + tr(")", "）");
     }
-    errorTitle.textContent = "XAML error" + where;
-    errorText.textContent = message || "Unknown error";
+    var title = stage === "xaml" ? tr("XAML render error", "XAML 渲染错误") : stage === "start" ? tr("Preview could not start", "无法启动预览") : tr("Previewer stopped", "预览进程已停止");
+    errorTitle.textContent = title + where;
+    errorText.textContent = message || tr("Unknown error", "未知错误");
     errorBox.style.display = "block";
     if (hasFrame) frameWrap.classList.add("dim");
-    else showPlaceholder("XAML error", "Fix the error above and keep typing.");
+    else showPlaceholder(title, tr("Fix the reported issue, then click Retry.", "修复报错后，点击「重试」。"));
   }
 
   function showPlaceholder(title, text) {
     emptyTitle.textContent = title;
-    emptyText.innerHTML = text;
+    emptyText.textContent = text;
     empty.style.display = "block";
   }
 
@@ -297,7 +308,7 @@
     frame.removeAttribute("src");
     frameWrap.classList.remove("visible");
     hideError();
-    showPlaceholder(title || "Rendering…", text || "Loading the page…");
+    showPlaceholder(title || tr("Rendering…", "正在渲染…"), text || tr("Loading the page…", "正在加载页面…"));
   }
 
   function setDisabled(value) {
@@ -312,7 +323,7 @@
       frameWrap.classList.remove("dim");
       empty.style.display = "none";
       errorBox.style.display = "none";
-      setStatus("Preview disabled", "");
+      setStatus(tr("Preview disabled", "预览已关闭"), "");
     }
   }
 
@@ -612,71 +623,78 @@
   api.onMessage(function (text) {
     var msg;
     try { msg = JSON.parse(text); } catch (e) { return; }
+    if (msg.client !== client) return;
     switch (msg.op) {
+      case "locale":
+        chinese = msg.chinese === true;
+        document.documentElement.lang = tr("en", "zh-CN");
+        updateToolbar();
+        break;
       case "file":
         fileEl.textContent = msg.name || "";
         fileEl.title = msg.path || "";
-        break;
-      case "layout":
-        renderLayout(msg.mode);
         break;
       case "disabled":
         setDisabled(true);
         break;
       case "clear":
         setDisabled(false);
-        clearFrame("Rendering…", "Loading " + (msg.name || "the page") + "…");
-        setStatus("Rendering…", "busy");
+        previewFailed = false;
+        updateToolbar();
+        clearFrame(tr("Rendering…", "正在渲染…"), tr("Loading ", "正在加载 ") + (msg.name || tr("the page", "页面")) + "…");
+        setStatus(tr("Rendering…", "正在渲染…"), "busy");
         break;
       case "pong":
+        if (Number.isInteger(msg.pollIntervalMs)) pollMs = msg.pollIntervalMs;
+        if (Number.isInteger(msg.backgroundPollIntervalMs)) idlePollMs = msg.backgroundPollIntervalMs;
+        requestPending = false;
+        needsSnapshot = false;
         pollInFlight = false;
         clearTimeout(pollFallback);
         schedulePoll(pollInterval());
         break;
       case "frame":
+        waitingForBuild = false;
         setDisabled(false);
+        previewFailed = false;
+        updateToolbar();
         showFrame(msg.data, msg.width, msg.height);
         hideError();
-        setStatus("Live · " + (msg.width || "?") + "×" + (msg.height || "?") + " · click to interact",
-          "ok");
+        if (msg.cached) setStatus(tr("Showing last preview", "显示上次预览"), "");
+        else setLiveStatus(msg.designContextSkipped);
         break;
       case "ok":
         setDisabled(false);
+        previewFailed = false;
+        updateToolbar();
         hideError();
-        if (hasFrame) setStatus("Live · " + frameW + "×" + frameH + " · click to interact", "ok");
-        else setStatus("Rendered", "ok");
+        setLiveStatus(msg.designContextSkipped);
         break;
       case "status":
-        setStatus(msg.text, /start|build|restart|install|switch|render/i.test(msg.text) ? "busy" : "");
+        setStatus(chinese && msg.zh ? msg.zh : msg.text, /start|build|restart|install|switch|render/i.test(msg.text) ? "busy" : "");
         break;
-      case "error":
-        showError(msg.message, msg.line, msg.position);
-        setStatus("Error — fix the XAML and keep typing", "error");
+      case "waiting-build":
+        waitingForBuild = true;
+        setDisabled(false);
+        if (!hasFrame) showPlaceholder(tr("Waiting for build output", "等待构建产物"), tr("Build ", "请构建 ") + (msg.project || tr("the Avalonia project", "Avalonia 项目")) + tr(" in OpenIDEA. This pane will render automatically when the output is ready.", "。产物就绪后将自动预览。"));
+        setStatus(tr("Waiting for compiled output", "等待构建产物"), "");
         break;
-      case "wake":
-        pollInFlight = false;
-        clearTimeout(pollFallback);
-        schedulePoll(0);
+      case "failed":
+        waitingForBuild = false;
+        showError(msg.message, msg.line, msg.position, msg.stage);
+        previewFailed = true;
+        updateToolbar();
+        if (msg.checkCompiledBinding) setStatus(tr("Check the binding. If C# changed, build in OpenIDEA before Retry", "请检查绑定。如果修改了 C#，请先构建，再点击「重试」"), "error");
+        else setStatus(tr("Preview paused — fix the issue and click Retry", "预览已暂停，请修复问题后点击「重试」"), "error");
         break;
     }
   });
 
   zoomBtn.addEventListener("click", function () {
     actualSize = !actualSize;
-    zoomBtn.textContent = actualSize ? "Fit" : "100%";
-    zoomBtn.title = actualSize ? "Fit the page to the preview pane" : "Show the page at actual size";
+    updateToolbar();
     layoutFrame();
   });
-
-  for (var li = 0; li < layoutButtons.length; li++) {
-    layoutButtons[li].addEventListener("click", function () {
-      var mode = this.getAttribute("data-layout");
-      if (!mode) return;
-      renderLayout(mode);
-      send({ op: "layout", mode: mode });
-    });
-  }
-  renderLayout(currentLayout);
 
   function openSettings() {
     send({ op: "open-settings" });
@@ -684,17 +702,19 @@
   settingsBtn.addEventListener("click", openSettings);
   openSettingsBtn.addEventListener("click", openSettings);
 
-  restartBtn.addEventListener("click", function () {
-    if (previewDisabled) return;
+  function requestPreview(op, status) {
+    if (previewDisabled || requestPending) return;
     hideError();
-    setStatus("Restarting previewer…", "busy");
-    send({ op: "restart" });
-    pollInFlight = false;
+    setStatus(status, "busy");
+    requestPending = true;
+    clearTimeout(pollTimer);
     clearTimeout(pollFallback);
-    if (visible) {
-      pollFallback = setTimeout(function () { pollInFlight = false; schedulePoll(200); }, 1500);
-    }
-    schedulePoll(400);
+    pollInFlight = true;
+    send({ op: op });
+    pollFallback = setTimeout(function () { requestPending = false; pollInFlight = false; schedulePoll(0); }, 1500);
+  }
+  restartBtn.addEventListener("click", function () {
+    requestPreview("restart", tr("Restarting previewer…", "正在重新启动预览…"));
   });
 
   if (window.ResizeObserver) {
@@ -710,12 +730,9 @@
     visible = value;
     if (visible) {
       pollInFlight = false;
+      needsSnapshot = true;
       clearTimeout(pollFallback);
-      send({ op: "hello" });
-      pollFallback = setTimeout(function () {
-        pollInFlight = false;
-        schedulePoll(40);
-      }, 1500);
+      schedulePoll(0);
     } else {
       clearTimeout(pollTimer);
       clearTimeout(pollFallback);
@@ -725,15 +742,16 @@
   if (window.IntersectionObserver) {
     var observer = new IntersectionObserver(function (entries) {
       for (var i = 0; i < entries.length; i++) {
-        setVisible(entries[i].isIntersecting && entries[i].intersectionRatio > 0);
+        inViewport = entries[i].isIntersecting && entries[i].intersectionRatio > 0;
+        setVisible(inViewport && !document.hidden);
       }
     }, { threshold: 0 });
-    observer.observe(document.documentElement);
+    observer.observe(stage);
   }
+  document.addEventListener("visibilitychange", function () { setVisible(inViewport && !document.hidden); });
 
   // Initial handshake: the plugin replies with the latest frame, if any.
-  send({ op: "hello" });
-  schedulePoll(200);
+  schedulePoll(0);
 })();
 </script>
 </body>

@@ -1,0 +1,50 @@
+diff --git a/src/features/plugins/views/editorLayout.tsx b/src/features/plugins/views/editorLayout.tsx
+--- a/src/features/plugins/views/editorLayout.tsx
++++ b/src/features/plugins/views/editorLayout.tsx
+@@ -35,14 +35,38 @@
+ 
+ const layoutKey = (pluginId: string, editorId: string, tabId: string) => `${pluginId}/${editorId}:${tabId}`;
+ 
+-function layoutOf(pluginId: string, decl: CustomEditorDecl, tabId: string, byTab: Record<string, EditorLayout>) {
+-  return byTab[layoutKey(pluginId, decl.id, tabId)] ?? (decl.layout === "preview" ? "preview" : "split");
+-}
+-
+-function setEditorLayout(pluginId: string, editorId: string, tabId: string, layout: EditorLayout) {
+-  useEditorLayouts.setState((s) => ({ byTab: { ...s.byTab, [layoutKey(pluginId, editorId, tabId)]: layout } }));
+-}
+-
++const avaloniaLayoutPreference = "openidea.plugins.kingxf.avalonia.previewLayout";
++
++function isAvaloniaPreview(pluginId: string, editorId: string) {
++  return pluginId === "kingxf.avalonia" && editorId === "preview";
++}
++
++function readAvaloniaLayout(): EditorLayout | undefined {
++  try {
++    const layout = localStorage.getItem(avaloniaLayoutPreference);
++    return layout === "editor" || layout === "split" || layout === "preview" ? layout : undefined;
++  } catch {
++    return undefined;
++  }
++}
++
++function layoutOf(pluginId: string, decl: CustomEditorDecl, tabId: string, byTab: Record<string, EditorLayout>) {
++  return byTab[layoutKey(pluginId, decl.id, tabId)]
++    ?? (isAvaloniaPreview(pluginId, decl.id) ? readAvaloniaLayout() : undefined)
++    ?? (decl.layout === "preview" ? "preview" : "split");
++}
++
++function setEditorLayout(pluginId: string, editorId: string, tabId: string, layout: EditorLayout) {
++  if (isAvaloniaPreview(pluginId, editorId)) {
++    try {
++      localStorage.setItem(avaloniaLayoutPreference, layout);
++    } catch {
++      // The current tab can still use the selected layout when storage is unavailable.
++    }
++  }
++  useEditorLayouts.setState((s) => ({ byTab: { ...s.byTab, [layoutKey(pluginId, editorId, tabId)]: layout } }));
++}
++
+ function LayoutActions({ pluginId, decl, tabId }: { pluginId: string; decl: CustomEditorDecl; tabId: string }) {
+   const layout = useEditorLayouts((s) => layoutOf(pluginId, decl, tabId, s.byTab));
+   const button = (value: EditorLayout, icon: string, title: string) => (

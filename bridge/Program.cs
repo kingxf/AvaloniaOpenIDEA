@@ -16,6 +16,8 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Xml;
+using System.Xml.Linq;
 using Avalonia.Remote.Protocol;
 using Avalonia.Remote.Protocol.Designer;
 using Avalonia.Remote.Protocol.Input;
@@ -30,12 +32,15 @@ internal static class Program
 {
     private static readonly object OutLock = new();
     private static readonly object SendLock = new();
+    private static readonly object UpdateLock = new();
 
     private static string _appPath = "";
+    private static string _xamlAssembly = "";
     private static string _projectDir = "";
     private static string _sessionDir = "";
     private static string _xamlProjectPath = "";
     private static string _framePath = "";
+    private static string? _snapshotDir;
     private static IAvaloniaRemoteTransportConnection? _connection;
     private static Process? _host;
     private static string _currentXaml = "";
@@ -43,9 +48,12 @@ internal static class Program
     private static readonly StringBuilder HostErrorTail = new();
     private static string _relXamlPath = "";
     private static string _xamlPath = "";
-    private static string _originalXaml = "";
+    private static bool _designerReady;
+    private static bool _hasDocument;
+    private static bool _frameReady;
+    private static bool _allowDesignFallback;
     private static bool _designSafe;
-    private static int _suppressedUnderflows;
+    private static string? _skippedDesignContextType;
     private static double _viewportWidth = -1;
     private static double _viewportHeight = -1;
     // Bumped for every UpdateXaml, so a scheduled repaint belongs to the latest load.
@@ -75,6 +83,10 @@ internal static class Program
         @"\s*=\s*(?:""[^""]*""|'[^']*')",
         RegexOptions.Compiled);
 
+    private static readonly Regex MissingPublicConstructor = new(
+        @"Unable to find public constructor for type\s+(?<type>[^\s(]+)\s*\(\s*\)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
     /// <summary>
     /// Returns a XAML document that can be rendered without the code-behind type.
     /// The editor sometimes includes a UTF-8 BOM in the document text; XamlX's
@@ -95,6 +107,50 @@ internal static class Program
         error.Contains("IL verification", StringComparison.OrdinalIgnoreCase) &&
         error.Contains("newobj", StringComparison.OrdinalIgnoreCase) &&
         error.Contains("Stack underflow", StringComparison.OrdinalIgnoreCase);
+
+    private static bool TryRemoveDesignDataContext(string xaml, string qualifiedName, int? line, out string result)
+    {
+        result = xaml;
+        var parts = qualifiedName.Split(':', 2);
+        var fullName = parts[^1];
+        var assembly = parts.Length == 2 ? parts[0] : null;
+        var separator = fullName.LastIndexOf('.');
+        if (separator < 0) return false;
+
+        XDocument document;
+        try
+        {
+            document = XDocument.Parse(xaml, LoadOptions.PreserveWhitespace | LoadOptions.SetLineInfo);
+        }
+        catch (XmlException)
+        {
+            return false;
+        }
+
+        var clrNamespace = fullName[..separator];
+        var typeName = fullName[(separator + 1)..];
+        var candidates = document.Descendants().Where(element =>
+            element.Name.LocalName == typeName &&
+            (element.Name.NamespaceName == "using:" + clrNamespace ||
+             element.Name.NamespaceName == "clr-namespace:" + clrNamespace ||
+             (assembly is not null && element.Name.NamespaceName == $"clr-namespace:{clrNamespace};assembly={assembly}")));
+        var allCandidates = candidates.ToArray();
+        var lineMatches = line is > 0
+            ? allCandidates.Where(element => ((IXmlLineInfo)element).LineNumber == line).Take(2).ToArray()
+            : Array.Empty<XElement>();
+        var matching = lineMatches.Length == 1 ? lineMatches : allCandidates.Take(2).ToArray();
+        if (matching.Length != 1) return false;
+
+        var context = matching[0].Parent;
+        if (context is null ||
+            (context.Name != XName.Get("Design.DataContext", "https://github.com/avaloniaui") &&
+             context.Name != XName.Get("DataContext", "http://schemas.microsoft.com/expression/blend/2008")))
+            return false;
+
+        context.ReplaceWith(new XText(new string('\n', context.ToString(SaveOptions.DisableFormatting).Count(character => character == '\n'))));
+        result = document.ToString(SaveOptions.DisableFormatting);
+        return true;
+    }
 
     private static void Emit(object payload)
     {
@@ -134,6 +190,7 @@ internal static class Program
             {
                 case "--host-app": hostApp = Next(); break;
                 case "--app": _appPath = Next() ?? ""; break;
+                case "--xaml-assembly": _xamlAssembly = Next() ?? ""; break;
                 case "--project-dir": _projectDir = Next() ?? ""; break;
                 case "--session-dir": _sessionDir = Next() ?? ""; break;
                 case "--xaml": _xamlPath = Next() ?? ""; break;
@@ -156,9 +213,8 @@ internal static class Program
             _relXamlPath = Path.GetRelativePath(_projectDir, _xamlPath).Replace('\\', '/');
             if (_xamlProjectPath.Length == 0)
                 _xamlProjectPath = "/" + _relXamlPath;
-            _originalXaml = File.ReadAllText(_xamlPath).TrimStart('\uFEFF');
-            _currentXaml = _originalXaml;
             _appPath = ResolveToolPath(_appPath, _projectDir);
+            _xamlAssembly = _xamlAssembly.Length == 0 ? _appPath : ResolveToolPath(_xamlAssembly, _projectDir);
             hostApp = ResolveToolPath(hostApp, _projectDir);
             if (!File.Exists(hostApp))
             {
@@ -170,6 +226,14 @@ internal static class Program
                 Emit(new { type = "fatal", message = $"Compiled application not found: {_appPath}" });
                 return 2;
             }
+            if (!File.Exists(_xamlAssembly))
+            {
+                Emit(new { type = "fatal", message = $"The startup project's output does not contain the AXAML assembly: {_xamlAssembly}" });
+                return 2;
+            }
+
+            if (OperatingSystem.IsWindows())
+                hostApp = UseOutputSnapshot(hostApp);
 
             var port = FreePort();
             var transport = new BsonTcpTransport();
@@ -181,6 +245,7 @@ internal static class Program
             string? line;
             while ((line = Console.In.ReadLine()) is not null)
             {
+                if (string.IsNullOrWhiteSpace(line)) continue;
                 try
                 {
                     using var doc = JsonDocument.Parse(line);
@@ -190,16 +255,24 @@ internal static class Program
                         case "update":
                             if (doc.RootElement.TryGetProperty("xaml", out var xamlEl) && xamlEl.GetString() is { } xaml)
                             {
-                                _originalXaml = xaml.TrimStart('\uFEFF');
-                                _currentXaml = _originalXaml;
-                                _designSafe = false;
-                                _suppressedUnderflows = 0;
-                                if (doc.RootElement.TryGetProperty("xamlRel", out var relEl) && relEl.GetString() is { Length: > 0 } rel)
+                                lock (UpdateLock)
                                 {
-                                    _xamlProjectPath = rel.StartsWith('/') ? rel : "/" + rel;
-                                    _relXamlPath = _xamlProjectPath.TrimStart('/');
+                                    _currentXaml = xaml.TrimStart('\uFEFF');
+                                    _hasDocument = true;
+                                    _allowDesignFallback = doc.RootElement.TryGetProperty("retryDesign", out var retry) && retry.ValueKind == JsonValueKind.True;
+                                    _designSafe = false;
+                                    _skippedDesignContextType = null;
+                                    if (doc.RootElement.TryGetProperty("skipDesignContext", out var skip) && skip.ValueKind == JsonValueKind.String &&
+                                        skip.GetString() is { Length: > 0 } typeName &&
+                                        TryRemoveDesignDataContext(_currentXaml, typeName, null, out var withoutDesignDataContext))
+                                    {
+                                        _currentXaml = withoutDesignDataContext;
+                                        _skippedDesignContextType = typeName;
+                                    }
+                                    if (doc.RootElement.TryGetProperty("xamlRel", out var relEl) && relEl.GetString() is { Length: > 0 } rel)
+                                        _xamlProjectPath = rel.StartsWith('/') ? rel : "/" + rel;
+                                    SendUpdate();
                                 }
-                                SendUpdate();
                             }
                             break;
                         case "resize":
@@ -210,7 +283,6 @@ internal static class Program
                             HandleInput(doc.RootElement);
                             break;
                         case "quit":
-                            Shutdown();
                             return 0;
                     }
                 }
@@ -220,14 +292,63 @@ internal static class Program
                 }
             }
 
-            Shutdown();
             return 0;
         }
         catch (Exception ex)
         {
             Emit(new { type = "fatal", message = ex.ToString() });
-            Shutdown();
             return 1;
+        }
+        finally
+        {
+            Shutdown();
+        }
+    }
+
+    private static bool IsWithinDirectory(string directory, string path)
+    {
+        var prefix = Path.TrimEndingDirectorySeparator(directory) + Path.DirectorySeparatorChar;
+        return path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string UseOutputSnapshot(string hostApp)
+    {
+        var source = Path.GetDirectoryName(_appPath)!;
+        var session = Path.GetFullPath(_sessionDir);
+        var snapshot = Path.Combine(session, $"runtime-{Guid.NewGuid():N}");
+        if (IsWithinDirectory(source, snapshot) || !IsWithinDirectory(source, _xamlAssembly))
+            throw new IOException("Cannot isolate the startup output: the preview session must be outside the build output, and the AXAML assembly must be inside it.");
+
+        Directory.CreateDirectory(snapshot);
+        _snapshotDir = snapshot;
+        CopyOutputDirectory(source, snapshot);
+
+        _appPath = Path.Combine(snapshot, Path.GetRelativePath(source, _appPath));
+        _xamlAssembly = Path.Combine(snapshot, Path.GetRelativePath(source, _xamlAssembly));
+        if (!File.Exists(_appPath) || !File.Exists(_xamlAssembly))
+            throw new IOException("The isolated preview is missing the startup or AXAML assembly. Build the startup project, then click Retry.");
+        if (IsWithinDirectory(source, hostApp))
+            hostApp = Path.Combine(snapshot, Path.GetRelativePath(source, hostApp));
+        Log("Windows preview uses an isolated copy of the build output");
+        return hostApp;
+    }
+
+    private static void CopyOutputDirectory(string source, string destination)
+    {
+        foreach (var entry in Directory.EnumerateFileSystemEntries(source))
+        {
+            var attributes = File.GetAttributes(entry);
+            if (attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+            var copy = Path.Combine(destination, Path.GetFileName(entry));
+            if (attributes.HasFlag(FileAttributes.Directory))
+            {
+                Directory.CreateDirectory(copy);
+                CopyOutputDirectory(entry, copy);
+            }
+            else
+            {
+                File.Copy(entry, copy);
+            }
         }
     }
 
@@ -279,6 +400,8 @@ internal static class Program
         var name = Path.GetFileNameWithoutExtension(_appPath);
         var runtimeConfig = Path.Combine(appDir, name + ".runtimeconfig.json");
         var depsFile = Path.Combine(appDir, name + ".deps.json");
+        if (!File.Exists(runtimeConfig))
+            throw new FileNotFoundException("The preview needs the project's .runtimeconfig.json. Build the startup project in OpenIDEA, check that it generates runtime configuration files, then click Retry.", runtimeConfig);
         var sessionId = Guid.NewGuid().ToString();
 
         var psi = new ProcessStartInfo(DotnetExecutable())
@@ -297,11 +420,8 @@ internal static class Program
             psi.StandardErrorEncoding = new UTF8Encoding(false);
         }
         psi.ArgumentList.Add("exec");
-        if (File.Exists(runtimeConfig))
-        {
-            psi.ArgumentList.Add("--runtimeconfig");
-            psi.ArgumentList.Add(runtimeConfig);
-        }
+        psi.ArgumentList.Add("--runtimeconfig");
+        psi.ArgumentList.Add(runtimeConfig);
         if (File.Exists(depsFile))
         {
             psi.ArgumentList.Add("--depsfile");
@@ -316,7 +436,7 @@ internal static class Program
         psi.ArgumentList.Add("avalonia-remote");
         psi.ArgumentList.Add(_appPath);
 
-        var host = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        var host = new Process { StartInfo = psi };
         host.OutputDataReceived += (_, e) =>
         {
             if (e.Data is { Length: > 0 }) Log("host: " + e.Data);
@@ -332,23 +452,21 @@ internal static class Program
                     HostErrorTail.Remove(0, HostErrorTail.Length - 4000);
             }
         };
-        host.Exited += (_, _) =>
-        {
-            string detail;
-            lock (HostErrorTail)
-                detail = HostErrorTail.ToString().Trim();
-            Emit(new { type = "host-exited", code = SafeExitCode(host), detail });
-        };
         _host = host;
         host.Start();
         host.BeginOutputReadLine();
         host.BeginErrorReadLine();
+        _ = ReportHostExit(host);
         Log($"started host app {Path.GetFileName(hostApp)} on port {port}");
     }
 
-    private static int SafeExitCode(Process p)
+    private static async Task ReportHostExit(Process host)
     {
-        try { return p.ExitCode; } catch { return -1; }
+        await host.WaitForExitAsync();
+        string detail;
+        lock (HostErrorTail)
+            detail = HostErrorTail.ToString().Trim();
+        Emit(new { type = "host-exited", code = host.ExitCode, detail });
     }
 
     private static void OnConnected(IAvaloniaRemoteTransportConnection connection)
@@ -362,6 +480,12 @@ internal static class Program
 
     private static void OnMessage(IAvaloniaRemoteTransportConnection connection, object message)
     {
+        lock (UpdateLock)
+            HandleMessage(message);
+    }
+
+    private static void HandleMessage(object message)
+    {
         switch (message)
         {
             case StartDesignerSessionMessage:
@@ -369,24 +493,31 @@ internal static class Program
                 Send(new ClientRenderInfoMessage { DpiX = 96, DpiY = 96 });
                 Send(new ClientViewportAllocatedMessage { Width = 900, Height = 640, DpiX = 96, DpiY = 96 });
                 Emit(new { type = "ready" });
+                _designerReady = true;
                 SendUpdate();
                 break;
             case UpdateXamlResultMessage result:
                 if (!string.IsNullOrEmpty(result.Error))
                 {
-                    if (!_designSafe && IsConstructorUnderflow(result.Error))
+                    string? failingDesignContextType = null;
+                    var withoutDesignDataContext = _currentXaml;
+                    if (_skippedDesignContextType is null && MissingPublicConstructor.Match(result.Error) is { Success: true } constructor &&
+                        TryRemoveDesignDataContext(_currentXaml, constructor.Groups["type"].Value, result.Exception?.LineNumber, out withoutDesignDataContext))
+                        failingDesignContextType = constructor.Groups["type"].Value;
+
+                    if (failingDesignContextType is not null)
                     {
-                        _designSafe = true;
-                        // HostApp can report the same failed update twice; ignore the
-                        // first stale error that arrives after the retry is sent.
-                        _suppressedUnderflows = 1;
-                        _currentXaml = ToDesignSafeXaml(_originalXaml);
+                        _skippedDesignContextType = failingDesignContextType;
+                        _currentXaml = withoutDesignDataContext;
+                        Log("design-time DataContext could not be constructed; retrying without it");
                         SendUpdate();
                         break;
                     }
-                    if (_designSafe && _suppressedUnderflows > 0 && IsConstructorUnderflow(result.Error))
+                    if (_allowDesignFallback && !_designSafe && IsConstructorUnderflow(result.Error))
                     {
-                        _suppressedUnderflows--;
+                        _designSafe = true;
+                        _currentXaml = ToDesignSafeXaml(_currentXaml);
+                        SendUpdate();
                         break;
                     }
                     Emit(new
@@ -404,14 +535,15 @@ internal static class Program
                 }
                 else
                 {
-                    Emit(new { type = "ok" });
+                    _frameReady = true;
+                    Emit(new { type = "ok", designContextType = _skippedDesignContextType });
                     ScheduleRepaint(_loadSerial);
                 }
                 break;
             case FrameMessage frame:
                 try
                 {
-                    HandleFrame(frame);
+                    if (_frameReady) HandleFrame(frame);
                 }
                 catch (Exception ex)
                 {
@@ -543,11 +675,13 @@ internal static class Program
 
     private static void SendUpdate()
     {
+        if (!_designerReady || !_hasDocument) return;
+        _frameReady = false;
         _loadSerial++;
         Send(new UpdateXamlMessage
         {
             Xaml = _currentXaml,
-            AssemblyPath = _appPath,
+            AssemblyPath = _xamlAssembly,
             XamlFileProjectPath = _xamlProjectPath,
         });
     }
@@ -578,7 +712,6 @@ internal static class Program
     private static void SendViewport(double width, double height)
     {
         Send(new ClientViewportAllocatedMessage { Width = width, Height = height, DpiX = 96, DpiY = 96 });
-        SendUpdate();
     }
 
     private static void HandleFrame(FrameMessage frame)
@@ -606,6 +739,18 @@ internal static class Program
             }
         }
         catch { }
+        if (_snapshotDir is not { } snapshot) return;
+        try
+        {
+            var session = Path.GetFullPath(_sessionDir);
+            if (IsWithinDirectory(session, snapshot) && Path.GetFileName(snapshot).StartsWith("runtime-", StringComparison.Ordinal) &&
+                (File.GetAttributes(snapshot) & FileAttributes.ReparsePoint) == 0)
+                Directory.Delete(snapshot, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log("could not remove the preview runtime copy: " + ex.Message);
+        }
     }
 }
 

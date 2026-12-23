@@ -1,0 +1,112 @@
+# Changelog / 更新日志
+
+All notable changes to **Avalonia UI for OpenIDEA** (`kingxf.avalonia`).
+
+本文件记录 **Avalonia UI for OpenIDEA**（`kingxf.avalonia`）的重要变更。当前已发布版本以仓库 Tag 和 GitHub Release 为准。
+
+---
+
+## v0.1.24 — 2026-12-23
+
+[English](#english--whats-new-in-0124) · [简体中文](#简体中文--0124-更新内容与新功能)
+
+### English — What's new in 0.1.24
+
+0.1.24 is a large update over 0.1.10. The live preview returns to the native AXAML editor split pane (the temporary plugin web-tab preview from 0.1.8–0.1.10 is removed), and adds reliable preview lifecycle handling, design-time fallbacks, inline AXAML checks, attribute-value completion, a Simplified Chinese interface, new performance settings, and documented decompiled navigation.
+
+#### New features
+
+- **Native split-pane preview for `.axaml` files** — the preview is again a document-bound `customEditors` split pane in the AXAML editor. Use OpenIDEA's own **Editor Only / Editor and Preview / Preview Only** buttons in the editor header. The preview toolbar shows the active file name and live status, plus **Settings**, **Fit / 100% zoom**, and **Restart / Retry**. Unsaved AXAML edits are sent straight to Avalonia's designer, switching AXAML tabs re-renders automatically with one reused previewer host, hidden panes stop polling, and pointer, wheel, keyboard and IME input drive the running controls.
+- **Reliable preview lifecycle** — preview never compiles the project: it evaluates MSBuild properties only and renders from existing Debug output. Without output it shows a **Waiting for build output** placeholder and starts automatically once the DLL, `.runtimeconfig.json` and `.deps.json` exist. Replaced build output is detected and the preview restarts with the new build; failures are tracked per AXAML file and pause automatic retries until you click **Retry**; errors include line/column details, previewer stderr tails, a configurable render timeout, and a .NET runtime hint when the previewer process exits.
+- **Design-time fallbacks**
+  - A `Design.DataContext` whose type has no public parameterless constructor is omitted from the preview copy only (source code is untouched); the status bar reports the skipped type.
+  - If a view with a DI constructor triggers `Error during IL verification: Stack underflow at 0000: newobj` when Avalonia's runtime XAML compiler instantiates `x:Class`, clicking **Retry** loads a design-safe copy without `x:Class` and event-handler attributes so the page still renders.
+  - AXAML inside a **class library** is previewed by locating the single desktop executable project that directly references it; missing or ambiguous startup projects produce actionable messages.
+  - On Windows the preview runs from an **isolated copy** of the build output so it no longer locks DLLs that the next build needs to replace.
+- **Inline AXAML diagnostics** (no build required) — error squiggles and messages for XML syntax errors (`AVXAML100`), unknown properties/events on about 40 common Avalonia controls (`AVXAML101`, backed by an embedded control schema), and invalid enum, boolean, numeric and attached-property values (`AVXAML102`, e.g. `HorizontalAlignment`, `Grid.Row`, `Width="Auto"`). Toolkit command bindings are also checked (`AVXAML001`/`AVXAML002`, such as `Command="{Binding Save}"` → `SaveCommand`). Messages follow the IDE language (English or Simplified Chinese).
+- **Attribute-value completion in `.axaml`** — inside quotes, Basic Completion (usually `Ctrl+Space`) offers values for common enums and booleans: `HorizontalAlignment`, `VerticalAlignment`, `Orientation`, `DockPanel.Dock`, `FlowDirection`, `ScrollBarVisibility`, `TextAlignment`, `TextWrapping`, `Stretch`, `StretchDirection`, `WindowState`, common boolean properties, attached properties, and `x:CompileBindings`. Matching is case-insensitive (`cen` → `Center`) and replaces the whole value without touching the quotes; bindings, markup extensions, comments and text content are ignored.
+- **Simplified Chinese UI** — plugin settings, preview toolbar, status messages, placeholders and AXAML diagnostics follow the OpenIDEA interface language (new `plugin/locales/zh-CN.json`).
+- **Performance and resource settings** — new settings under **Settings › Plugins › Avalonia UI**:
+  - `preview.pollIntervalMs` (default 70, 50–1000)
+  - `preview.backgroundPollIntervalMs` (default 750, 250–5000)
+  - `preview.xamlDebounceMs` (default 180, 50–1000)
+  - `preview.outputCheckIntervalMs` (default 700, 100–5000)
+  - `preview.idleTimeoutSeconds` (default 5, 1–120) — idle previewers are stopped and restarted from existing output on demand
+  - `preview.renderTimeoutSeconds` (default 30, 5–180)
+  - `editor.scanFileLimit` (default 300, 50–2000)
+- **Go to Definition with API documentation** — decompiled C# files are now named `AvaloniaDecompiled-docs-<Type>.cs` and include XML documentation comments when the library ships them. Older undocumented cache files are discarded and regenerated automatically. The decompiler helper also reads `obj/project.assets.json` and NuGet package folders, so Avalonia types can resolve after `restore` even without a build output (build output is still preferred). Background decompilation now runs in a host task, exposes failures as notifications, and writes a diagnostic trace to `decompile-trace.log` in the plugin data directory.
+- **Optional global layout memory** — `host-patches/openidea-v0.1.62-avalonia-layout.patch` is an optional patch for an OpenIDEA v0.1.62 source checkout that remembers the last Editor Only / Split / Preview Only choice globally for `kingxf.avalonia/preview`. See `host-patches/README.md`.
+- **Scaffolding polish** — **Avalonia: New Project…** now offers a template picker (`avalonia.mvvm`, `avalonia.app`, `avalonia.xplat`), prompts for the project name, installs `Avalonia.Templates` when missing, and passes `-f net10.0` on .NET 10 SDKs. `scripts/export-axaml-schema.ps1` regenerates the embedded AXAML control schema from an Avalonia build output.
+
+#### Changes and fixes
+
+- Removed the temporary plugin **web-tab preview** (`[[contributes.webTabs]]`) and the `Avalonia: Preview Layout…` command introduced in 0.1.8–0.1.10; preview is once again the native AXAML editor split pane.
+- Turning **Enable live preview** off now stops rendering, previewer processes and caches; the native pane stays available and shows a "Preview is disabled" card with an **Open Preview Settings** button. Use **Editor Only** to hide the pane.
+- Preview and **Retry** never run `dotnet build`; they only evaluate MSBuild properties. Build the startup project in OpenIDEA when output is missing.
+- Preview tabs now reuse one previewer host when switching AXAML pages, stop sessions when moving to a non-AXAML editor, reap idle previewers, and cache the last frame per file.
+- Fixed Go to Definition first-click queueing (queue is now created before slow local lookups and the timer is re-armed from events/polls), made failures visible, and invalidated old decompiled caches so documentation is included.
+- Cleaned up preview saving/locking behavior on Windows with an isolated output copy.
+- Added `roxmltree 0.21.1` for AXAML diagnostics.
+
+#### Upgrade notes
+
+- **Preview moved back to the native split pane.** Layout choice (Editor Only / Split / Preview Only) is stored per editor tab by OpenIDEA; for the old global memory behavior apply the optional `host-patches/openidea-v0.1.62-avalonia-layout.patch` to your OpenIDEA source build.
+- **Permissions** are unchanged from 0.1.8–0.1.10 (`project.read`, `project.write`, `editor.read`, `process:dotnet`, `events`); upgrading keeps your existing grant.
+- **Requirements** are unchanged: OpenIDEA `0.1.62` (plugin API `^1.24`), .NET SDK 10.0+, Windows 10 (22H2)/11, Linux or macOS, and a trusted, restored Avalonia project.
+- Go to Definition now needs a `restore` (or built output) rather than a successful build; the first Ctrl+Click on a type may take a moment while its decompiled file is generated, then opens instantly from cache.
+
+---
+
+### 简体中文 — 0.1.24 更新内容与新功能
+
+0.1.24 是相对 0.1.10 的一次大幅更新：实时预览回到 **AXAML 编辑器原生分栏**（移除 0.1.8–0.1.10 的临时 Web 标签页预览方案），并新增可靠的预览生命周期管理、设计期回退、AXAML 行内诊断、属性值补全、简体中文界面、性能设置，以及带 API 文档注释的反编译跳转。
+
+#### 新功能
+
+- **`.axaml` 原生分栏预览** — 预览重新作为文档绑定的 `customEditors` 分栏显示在 AXAML 编辑器中，直接使用 OpenIDEA 编辑器标题栏自带的 **Editor Only / Editor and Preview / Preview Only** 按钮切换。预览工具栏显示当前文件名与实时状态，并提供 **设置**、**适应窗口 / 100% 缩放**、**重新启动 / 重试**。未保存的 AXAML 改动直接发给 Avalonia 设计器；切换 AXAML 标签页时复用同一个预览宿主自动重绘；不可见的面板停止轮询；鼠标、滚轮、键盘和输入法输入都会驱动运行中的控件。
+- **可靠的预览生命周期** — 预览**不再编译项目**，只通过 `dotnet msbuild -getProperty` 评估项目属性并复用已有 Debug 输出。没有输出时显示「等待构建产物」占位提示，DLL、`.runtimeconfig.json` 和 `.deps.json` 就绪后自动开始渲染。检测到构建产物被替换时会用新产物重启预览；错误按 AXAML 文件独立记录，出错后暂停自动重试，修复后点击 **Retry** 再试；错误信息包含行列位置、预览进程 stderr 尾部、可配置的渲染超时，以及预览进程退出时的 .NET 运行时提示。
+- **设计期回退**
+  - `Design.DataContext` 的类型没有公开无参构造函数时，只在预览副本中省略该设计期数据上下文（不修改源文件），状态栏会提示被跳过的类型。
+  - 使用依赖注入构造函数的视图触发 `Error during IL verification: Stack underflow at 0000: newobj` 时，点击 **重试** 会用去掉 `x:Class` 和事件处理器属性的设计安全副本渲染，页面仍可显示。
+  - **类库**中的 AXAML：自动查找唯一一个直接引用该类库的桌面可执行项目并作为预览宿主；缺少或有多个候选时会给出明确提示。
+  - Windows 下预览使用构建输出的**隔离副本**，不再占用 `bin` 中的 DLL，后续重新构建不会被锁文件阻塞。
+- **AXAML 行内诊断**（无需构建）— 标记 XML 语法错误（`AVXAML100`）、约 40 个常见 Avalonia 控件上不存在的属性/事件（`AVXAML101`，使用内嵌控件 schema）、无效的枚举/布尔/数字/附加属性值（`AVXAML102`，如 `HorizontalAlignment`、`Grid.Row`、`Width="Auto"`）。同时检查 Toolkit 命令绑定（`AVXAML001`/`AVXAML002`，例如 `Command="{Binding Save}"` 应改为 `SaveCommand`）。提示文字跟随 IDE 语言（英文或简体中文）。
+- **`.axaml` 属性值补全** — 在引号内触发基本补全（通常 `Ctrl+Space`）即可选择常见枚举和布尔值：`HorizontalAlignment`、`VerticalAlignment`、`Orientation`、`DockPanel.Dock`、`FlowDirection`、`ScrollBarVisibility`、`TextAlignment`、`TextWrapping`、`Stretch`、`StretchDirection`、`WindowState`、常见布尔属性、附加属性以及 `x:CompileBindings`。匹配不区分大小写（输入 `cen` 可插入 `Center`），替换整个值并保留引号；不会干扰绑定、标记扩展、注释和文本内容。
+- **简体中文界面** — 插件设置、预览工具栏、状态提示、占位文字和 AXAML 诊断都跟随 OpenIDEA 界面语言（新增 `plugin/locales/zh-CN.json`）。
+- **性能与资源设置** — 在 **设置 › 插件 › Avalonia UI** 中新增：
+  - `preview.pollIntervalMs`（默认 70，范围 50–1000）
+  - `preview.backgroundPollIntervalMs`（默认 750，范围 250–5000）
+  - `preview.xamlDebounceMs`（默认 180，范围 50–1000）
+  - `preview.outputCheckIntervalMs`（默认 700，范围 100–5000）
+  - `preview.idleTimeoutSeconds`（默认 5，范围 1–120）— 空闲预览进程自动停止，再次使用时从已有产物重新启动
+  - `preview.renderTimeoutSeconds`（默认 30，范围 5–180）
+  - `editor.scanFileLimit`（默认 300，范围 50–2000）
+- **带 API 文档注释的跳转到定义** — 反编译文件改名 `AvaloniaDecompiled-docs-<类型>.cs`，库带有 XML 文档时反编译结果会保留文档注释；旧版无注释的缓存会被自动丢弃并重新生成。反编译辅助程序还会读取 `obj/project.assets.json` 与 NuGet 包目录，项目只要 `restore` 过（即使尚未构建出产物）也能解析 Avalonia 类型（仍优先使用构建输出）。后台反编译在宿主任务中执行，失败会弹出通知，并在插件数据目录的 `decompile-trace.log` 记录诊断轨迹。
+- **可选的全局布局记忆补丁** — `host-patches/openidea-v0.1.62-avalonia-layout.patch` 是可选的 OpenIDEA v0.1.62 源码补丁，让 `kingxf.avalonia/preview` 的 Editor Only / Split / Preview Only 选择全局记忆，作为新标签页的默认布局。用法见 `host-patches/README.md`。
+- **脚手架完善** — **Avalonia: 新建项目…** 支持模板选择（`avalonia.mvvm`、`avalonia.app`、`avalonia.xplat`）、提示项目名、缺少 `Avalonia.Templates` 时自动安装，并在 .NET 10 SDK 下传入 `-f net10.0`。新增 `scripts/export-axaml-schema.ps1`，可从 Avalonia 构建输出重新导出内嵌的控件诊断 schema。
+
+#### 变更与修复
+
+- 移除 0.1.8–0.1.10 引入的临时**插件 Web 标签页预览**（`[[contributes.webTabs]]`）以及 `Avalonia: Preview Layout…` 命令；预览恢复为 AXAML 编辑器的原生分栏。
+- 关闭 **Enable live preview / 启用实时预览** 后停止渲染、停止预览进程并清理缓存；原生面板仍保留，显示「预览已关闭」卡片和「打开预览设置」按钮。需要隐藏面板时选择 **仅编辑器（Editor Only）**。
+- 预览和 **重试** 都不会执行 `dotnet build`，只评估 MSBuild 属性；缺少构建产物时请在 OpenIDEA 中手动构建启动项目。
+- 切换 AXAML 页面时复用同一个预览宿主；切到非 AXAML 编辑器时停止预览会话；空闲预览自动回收；每个文件缓存最后一帧画面。
+- 修复跳转定义首次点击无法入队的问题（现在在慢速本地查找之前先入队，并由事件/轮询补挂定时器），失败信息可见，并自动淘汰旧反编译缓存以生成带文档注释的源码。
+- 修复 Windows 下预览占用待替换构建产物的问题。
+- 新增依赖 `roxmltree 0.21.1` 用于 AXAML 行内诊断。
+
+#### 升级提示
+
+- **预览回到原生分栏**：布局选择（仅编辑器 / 分栏 / 仅预览）由 OpenIDEA 按编辑器标签页保存；如需原先的全局记忆行为，请对自行构建的 OpenIDEA 源码应用可选补丁 `host-patches/openidea-v0.1.62-avalonia-layout.patch`。
+- **权限**与 0.1.8–0.1.10 相同（`project.read`、`project.write`、`editor.read`、`process:dotnet`、`events`），升级后会沿用已有授权。
+- **环境要求**不变：OpenIDEA `0.1.62`（插件 API `^1.24`）、.NET SDK 10.0+、Windows 10（22H2）/11、Linux 或 macOS，以及处于可信状态且已还原依赖的 Avalonia 项目。
+- 跳转到定义现在只需执行过 `restore`（或已有构建输出）即可使用；首次 Ctrl+点击某个类型时可能出现短暂等待（后台生成反编译文件），之后直接命中缓存立即打开。
+
+---
+
+## Earlier releases / 早期版本
+
+- **v0.1.10** — Go to Definition resolves Avalonia types/members by decompiling the project's built assemblies with ICSharpCode.Decompiler; removed plugin-generated metadata-as-source stubs. / 跳转到定义改为用 ICSharpCode.Decompiler 反编译项目构建程序集；移除插件自解析的元数据存根。
+- **v0.1.9** — Introduced decompiled Go to Definition and the interactive preview. / 引入反编译跳转与可交互预览。
+- **v0.1.8** — Signed publisher key and first OpenIDEA marketplace listing; preview briefly moved to a plugin web tab (reverted in 0.1.24). / 首次签名并上架 OpenIDEA 插件市场；预览曾短暂改为插件 Web 标签页（0.1.24 已改回原生分栏）。
+- **v0.1.1 – v0.1.6** — CommunityToolkit.MVVM assistance, `.NET 10 / Windows 10 / Linux / macOS` support, preview on/off switch, new-file templates and scaffolding. / CommunityToolkit.MVVM 辅助、.NET 10 / Windows 10 / Linux / macOS 支持、预览开关、文件模板与脚手架。

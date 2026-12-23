@@ -15,43 +15,47 @@ var assembliesDir = "";
 var outDir = "";
 var typeArg = "";
 var memberArg = "";
+var assetsPath = "";
+var frameworkArg = "";
 for (var i = 0; i < args.Length; i++)
 {
     if (args[i] == "--assemblies" && i + 1 < args.Length) assembliesDir = args[++i];
     else if (args[i] == "--out-dir" && i + 1 < args.Length) outDir = args[++i];
     else if (args[i] == "--type" && i + 1 < args.Length) typeArg = args[++i];
     else if (args[i] == "--member" && i + 1 < args.Length) memberArg = args[++i];
+    else if (args[i] == "--assets" && i + 1 < args.Length) assetsPath = args[++i];
+    else if (args[i] == "--framework" && i + 1 < args.Length) frameworkArg = args[++i];
 }
 if (assembliesDir.Length == 0 || outDir.Length == 0 || typeArg.Length == 0)
 {
-    EmitError("usage: AvaloniaDecompiler --assemblies <dir> --out-dir <dir> --type <name> [--member <name>]");
+    EmitError("usage: AvaloniaDecompiler --assemblies <dir> --out-dir <dir> --type <name> [--member <name>] [--assets <file>] [--framework <tfm>]");
     return 2;
 }
-if (!Directory.Exists(assembliesDir))
+if (!Directory.Exists(assembliesDir) && !File.Exists(assetsPath))
 {
-    EmitError($"assemblies directory not found: {assembliesDir}");
+    EmitError("No build output or NuGet restore metadata was found. Restore the project and try again.");
     return 2;
 }
 
 try
 {
-    var resolved = ResolveType(assembliesDir, typeArg);
+    var assemblyFiles = EnumerateAssemblyFiles(assembliesDir, assetsPath, frameworkArg);
+    var resolved = ResolveType(assemblyFiles, typeArg);
     if (resolved is null)
     {
-        EmitError($"type {typeArg} was not found in {assembliesDir}");
+        EmitError($"Type {typeArg} was not found in the build output or restored dependencies. Restore the project, then try again.");
         return 3;
     }
     var (fullName, assemblyPath) = resolved.Value;
     var settings = new DecompilerSettings
     {
         ThrowOnAssemblyResolveErrors = false,
-        ShowXmlDocumentation = false,
+        ShowXmlDocumentation = true,
     };
 
     if (memberArg.Length > 0)
     {
-        var resolver = new UniversalAssemblyResolver(assemblyPath, false, null);
-        resolver.AddSearchDirectory(assembliesDir);
+        var resolver = CreateResolver(assemblyPath, assemblyFiles);
         var probe = new CSharpDecompiler(assemblyPath, resolver, settings);
         var typeSystem = probe.TypeSystem;
         IType? type = typeSystem.FindType(new FullTypeName(fullName));
@@ -78,7 +82,7 @@ try
                 EmitError($"member {memberArg} is declared on nested type {declaringName}");
                 return 4;
             }
-            var declaringResolved = ResolveType(assembliesDir, declaringName);
+            var declaringResolved = ResolveType(assemblyFiles, declaringName);
             if (declaringResolved is null)
             {
                 EmitError($"declaring type {declaringName} was not found in {assembliesDir}");
@@ -91,11 +95,10 @@ try
 
     var safe = string.Concat(fullName.Select(c => char.IsLetterOrDigit(c) || c is '.' or '_' or '-' ? c : '_'));
     Directory.CreateDirectory(outDir);
-    var outPath = Path.Combine(outDir, $"AvaloniaDecompiled-{safe}.cs");
+    var outPath = Path.Combine(outDir, $"AvaloniaDecompiled-docs-{safe}.cs");
     if (!File.Exists(outPath) || new FileInfo(outPath).Length == 0)
     {
-        var resolver = new UniversalAssemblyResolver(assemblyPath, false, null);
-        resolver.AddSearchDirectory(assembliesDir);
+        var resolver = CreateResolver(assemblyPath, assemblyFiles);
         var decompiler = new CSharpDecompiler(assemblyPath, resolver, settings);
         var text = decompiler.DecompileTypeAsString(new FullTypeName(fullName));
         var tmp = outPath + ".tmp";
@@ -123,14 +126,12 @@ static void EmitError(string message)
     Console.Error.WriteLine(message);
 }
 
-static (string FullName, string File)? ResolveType(string dir, string name)
+static (string FullName, string File)? ResolveType(IEnumerable<string> assemblyFiles, string name)
 {
     var exact = name.Contains('.');
-    var candidates = new List<(int rank, string fullName, string file)>();
-    var files = Directory.EnumerateFiles(dir, "*.dll")
+    var files = assemblyFiles
         .Where(f => !f.EndsWith(".resources.dll", StringComparison.OrdinalIgnoreCase))
-        .OrderBy(f => Rank(f, name))
-        .ThenBy(f => f, StringComparer.OrdinalIgnoreCase);
+        .OrderBy(f => Rank(f, name));
     foreach (var file in files)
     {
         try
@@ -148,11 +149,6 @@ static (string FullName, string File)? ResolveType(string dir, string name)
                 var ns = md.GetString(td.Namespace);
                 var fullName = ns.Length == 0 ? tdName : ns + "." + tdName;
                 if (exact && fullName != name) continue;
-                var rank = fullName.StartsWith("Avalonia", StringComparison.Ordinal) ? 0
-                    : fullName.StartsWith("System", StringComparison.Ordinal) ? 2 : 1;
-                candidates.Add((rank, fullName, file));
-                // Files are visited in preference order (Avalonia*.dll first), so the
-                // first match is the best one and scanning hundreds of other DLLs can stop.
                 return (fullName, file);
             }
         }
@@ -162,6 +158,73 @@ static (string FullName, string File)? ResolveType(string dir, string name)
         }
     }
     return null;
+}
+
+static UniversalAssemblyResolver CreateResolver(string assemblyPath, IEnumerable<string> assemblyFiles)
+{
+    var resolver = new UniversalAssemblyResolver(assemblyPath, false, null);
+    foreach (var directory in assemblyFiles
+        .Select(Path.GetDirectoryName)
+        .Where(directory => !string.IsNullOrEmpty(directory))
+        .Distinct(StringComparer.OrdinalIgnoreCase))
+        resolver.AddSearchDirectory(directory!);
+    return resolver;
+}
+
+static IReadOnlyList<string> EnumerateAssemblyFiles(string directory, string assetsPath, string framework)
+{
+    var paths = new List<string>();
+    if (Directory.Exists(directory))
+        paths.AddRange(Directory.EnumerateFiles(directory, "*.dll").Order(StringComparer.OrdinalIgnoreCase));
+    if (!File.Exists(assetsPath))
+        return paths;
+
+    try
+    {
+        using var assets = JsonDocument.Parse(File.ReadAllText(assetsPath));
+        var root = assets.RootElement;
+        if (!root.TryGetProperty("targets", out var targets)
+            || !root.TryGetProperty("libraries", out var libraries)
+            || !root.TryGetProperty("packageFolders", out var folders))
+            return paths;
+
+        var target = targets.EnumerateObject().FirstOrDefault(entry =>
+            string.Equals(entry.Name, framework, StringComparison.OrdinalIgnoreCase)
+            || entry.Name.StartsWith(framework + "/", StringComparison.OrdinalIgnoreCase));
+        if (target.Value.ValueKind == JsonValueKind.Undefined)
+            target = targets.EnumerateObject().FirstOrDefault();
+        if (target.Value.ValueKind != JsonValueKind.Object)
+            return paths;
+
+        var files = new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
+        foreach (var dependency in target.Value.EnumerateObject())
+        {
+            if (!libraries.TryGetProperty(dependency.Name, out var library)
+                || !library.TryGetProperty("type", out var type) || type.GetString() != "package"
+                || !library.TryGetProperty("path", out var packagePath) || packagePath.GetString() is not { } package
+                || !dependency.Value.TryGetProperty("runtime", out var runtime))
+                continue;
+
+            foreach (var asset in runtime.EnumerateObject())
+            {
+                if (!asset.Name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                foreach (var folder in folders.EnumerateObject())
+                {
+                    var path = Path.Combine(folder.Name, package, asset.Name);
+                    if (!File.Exists(path))
+                        continue;
+                    if (files.Add(path))
+                        paths.Add(path);
+                    break;
+                }
+            }
+        }
+    }
+    catch (JsonException) { }
+    catch (IOException) { }
+
+    return paths;
 }
 
 static int Rank(string file, string name)

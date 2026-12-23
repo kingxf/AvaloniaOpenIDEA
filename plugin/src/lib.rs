@@ -1,18 +1,13 @@
 //! Avalonia UI for OpenIDEA.
 //!
 //! Two things live here:
-//! * **Live preview** — a plugin web tab (`[[contributes.webTabs]]`) opened beside the
-//!   active `.axaml` file polls this plugin. The plugin reads the active document, starts
-//!   a small .NET bridge (`AvaloniaPreviewBridge`) which speaks Avalonia's designer
-//!   protocol to the `Avalonia.Designer.HostApp` that ships inside the project's own
-//!   Avalonia NuGet package, and forwards rendered PNG frames to the preview tab. The
-//!   plugin owns the tab's layout (Editor Only / Editor and Preview / Preview Only):
-//!   the choice is stored globally in its private directory and turning the preview off
-//!   simply closes the tab, so no preview pane remains on the right.
+//! * **Live preview** — a pane in the AXAML editor streams interactive
+//!   frames from the Avalonia designer via a .NET bridge.
 //! * **Project scaffolding** — a command that runs `dotnet new` with the official
 //!   Avalonia templates inside the open folder and opens the result in a new window.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -22,51 +17,76 @@ use openidea_plugin::providers::{
     CompletionItem, CompletionKind, Document as EditorDocument, Providers,
 };
 use openidea_plugin::text;
-use openidea_plugin::views::{
-    Body, TabPlacement, View, ViewEvent, Viewport, Views, WebTab, WebTabPatch,
-};
+use openidea_plugin::views::{Body, View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    Context, Diagnostic, Error, Event, EventKind, FileKind, Invocation, Location, LogLevel,
+    Context, Diagnostic, Error, Event, EventKind, FileKind, FileStat, Invocation, Location, LogLevel,
     NotificationLevel, PickItem, Plugin, Position, Project, Range, Severity, register_plugin,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// `[[contributes.webTabs]]` id and the per-window key of the single preview tab.
-const PREVIEW_TAB_ID: &str = "preview";
-const PREVIEW_TAB_KEY: &str = "preview";
-const PREVIEW_TAB_TITLE: &str = "Avalonia Preview";
-/// File in the plugin's private directory remembering the last layout globally.
-const LAYOUT_FILE: &str = "preview-layout.txt";
-/// Timer event used to reopen the preview tab after closing it to change editor groups.
-const PREVIEW_RELAYOUT_TIMER: &str = "preview-relayout";
+mod axaml_diagnostics;
+mod xaml_values;
+
+fn chinese_ui() -> bool {
+    host::locale().split(['-', '_']).next().is_some_and(|language| language.eq_ignore_ascii_case("zh"))
+}
+
+const PREVIEW_EDITOR_ID: &str = "preview";
+const PREVIEW_IDLE_TIMER: &str = "preview-idle";
+const PREVIEW_POLL_INTERVAL_SETTING: &str = "preview.pollIntervalMs";
+const PREVIEW_BACKGROUND_POLL_INTERVAL_SETTING: &str = "preview.backgroundPollIntervalMs";
+const PREVIEW_XAML_DEBOUNCE_SETTING: &str = "preview.xamlDebounceMs";
+const PREVIEW_OUTPUT_CHECK_INTERVAL_SETTING: &str = "preview.outputCheckIntervalMs";
+const PREVIEW_IDLE_TIMEOUT_SETTING: &str = "preview.idleTimeoutSeconds";
+const PREVIEW_RENDER_TIMEOUT_SETTING: &str = "preview.renderTimeoutSeconds";
+const EDITOR_SCAN_FILE_LIMIT_SETTING: &str = "editor.scanFileLimit";
 
 /// The .NET bridge, compiled ahead of time and embedded into the Wasm component.
 /// On first use it is written to the plugin's private directory and run with `dotnet`.
 const BRIDGE_FILES: [(&str, &[u8]); 4] = [
-    ("AvaloniaPreviewBridge.dll", include_bytes!("../bridge-bin/AvaloniaPreviewBridge.dll")),
-    ("Avalonia.Remote.Protocol.dll", include_bytes!("../bridge-bin/Avalonia.Remote.Protocol.dll")),
+    (
+        "AvaloniaPreviewBridge.dll",
+        include_bytes!("../bridge-bin/AvaloniaPreviewBridge.dll"),
+    ),
+    (
+        "Avalonia.Remote.Protocol.dll",
+        include_bytes!("../bridge-bin/Avalonia.Remote.Protocol.dll"),
+    ),
     (
         "AvaloniaPreviewBridge.runtimeconfig.json",
         include_bytes!("../bridge-bin/AvaloniaPreviewBridge.runtimeconfig.json"),
     ),
-    ("AvaloniaPreviewBridge.deps.json", include_bytes!("../bridge-bin/AvaloniaPreviewBridge.deps.json")),
+    (
+        "AvaloniaPreviewBridge.deps.json",
+        include_bytes!("../bridge-bin/AvaloniaPreviewBridge.deps.json"),
+    ),
 ];
 
 /// The ICSharpCode.Decompiler-based helper used for "Go to Decompiled Source".
 /// Extracted to the plugin's private directory on activation; run with `dotnet`.
 const DECOMPILER_FILES: [(&str, &[u8]); 4] = [
-    ("AvaloniaDecompiler.dll", include_bytes!("../decompiler-bin/AvaloniaDecompiler.dll")),
-    ("ICSharpCode.Decompiler.dll", include_bytes!("../decompiler-bin/ICSharpCode.Decompiler.dll")),
+    (
+        "AvaloniaDecompiler.dll",
+        include_bytes!("../decompiler-bin/AvaloniaDecompiler.dll"),
+    ),
+    (
+        "ICSharpCode.Decompiler.dll",
+        include_bytes!("../decompiler-bin/ICSharpCode.Decompiler.dll"),
+    ),
     (
         "AvaloniaDecompiler.runtimeconfig.json",
         include_bytes!("../decompiler-bin/AvaloniaDecompiler.runtimeconfig.json"),
     ),
-    ("AvaloniaDecompiler.deps.json", include_bytes!("../decompiler-bin/AvaloniaDecompiler.deps.json")),
+    (
+        "AvaloniaDecompiler.deps.json",
+        include_bytes!("../decompiler-bin/AvaloniaDecompiler.deps.json"),
+    ),
 ];
 
 /// Timer event that runs queued background decompilations and auto-opens the result.
 const DECOMPILE_TIMER: &str = "decompile-poll";
+const DOCUMENTED_SOURCE_PREFIX: &str = "AvaloniaDecompiled-docs-";
 
 #[derive(Clone)]
 enum DecompileKind {
@@ -107,6 +127,27 @@ impl CachedLocation {
 struct BuildInfo {
     target_path: String,
     host_app: String,
+    executable: bool,
+}
+
+#[derive(Clone)]
+struct PreviewTarget {
+    startup: BuildInfo,
+    xaml_assembly: String,
+    startup_project: String,
+}
+
+impl PreviewTarget {
+    fn outputs(&self, project: &Project) -> Option<[FileStat; 4]> {
+        let stem = self.startup.target_path.strip_suffix(".dll")?;
+        let info = |path: &str| project.stat(path).ok().filter(|stat| stat.kind == FileKind::File && stat.size > 0);
+        Some([
+            info(&self.startup.target_path)?,
+            info(&self.xaml_assembly)?,
+            info(&format!("{stem}.runtimeconfig.json"))?,
+            info(&format!("{stem}.deps.json"))?,
+        ])
+    }
 }
 
 /// One generated or handwritten member that can be suggested in XAML/C#.
@@ -163,8 +204,14 @@ struct Frame {
     data: String,
 }
 
+struct CachedPreviewFrame {
+    frame: Frame,
+    design_context_skipped: bool,
+}
+
 struct Session {
     xaml_path: String,
+    csproj: String,
     /// Directory of the .csproj the session was started for.
     project_dir: String,
     session_dir: String,
@@ -175,75 +222,42 @@ struct Session {
     stderr_tail: String,
     /// Document version last sent to the previewer.
     version: Option<u64>,
-    /// Latest frame produced by the bridge. Kept so the preview tab can show the
-    /// current picture immediately after it mounts (hello).
-    last_frame: Option<Frame>,
+    pending_edit: Option<(u64, Instant)>,
+    waiting_since: Option<Instant>,
+    outputs: [FileStat; 4],
+    output_check: Instant,
+    output_change: Option<[FileStat; 4]>,
+    design_context_skipped: bool,
+    design_fallbacks: HashMap<String, String>,
+    last_poll: Instant,
     /// Monotonic counter used to keep the most recently used sessions when
     /// several project windows are open.
     last_used: u64,
 }
 
-/// The three preview layouts offered in the preview toolbar and
-/// `Avalonia: Preview Layout…`. Stored globally in the plugin directory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PreviewLayout {
-    /// No preview tab at all; only the text editor is shown.
-    EditorOnly,
-    /// The preview tab opens in the editor group to the right.
-    Split,
-    /// The preview tab opens in the active editor group and takes focus.
-    PreviewOnly,
-}
-
-impl PreviewLayout {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::EditorOnly => "editor",
-            Self::Split => "split",
-            Self::PreviewOnly => "preview",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        match value.trim() {
-            "editor" => Some(Self::EditorOnly),
-            "split" => Some(Self::Split),
-            "preview" => Some(Self::PreviewOnly),
-            _ => None,
-        }
-    }
-}
-
-fn layout_file_path() -> Option<String> {
-    host::fs::plugin_dir().ok().map(|dir| join(&dir, LAYOUT_FILE))
-}
-
-fn load_preview_layout() -> PreviewLayout {
-    let Some(path) = layout_file_path() else { return PreviewLayout::Split };
-    host::fs::read_file(&path)
-        .ok()
-        .and_then(|text| PreviewLayout::parse(&text))
-        .unwrap_or(PreviewLayout::Split)
-}
-
-fn save_preview_layout(layout: PreviewLayout) {
-    if let Some(path) = layout_file_path() {
-        let _ = host::fs::write_file(&path, layout.as_str());
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.close_stdin();
+        let _ = self.child.wait(300);
     }
 }
 
 #[derive(Default)]
 struct WindowState {
-    /// Absolute root of the project window.
-    project_root: String,
-    /// Last focused `.axaml` document in this window.
     active_xaml: Option<String>,
-    /// Whether the plugin's preview web tab is currently open in this window.
-    preview_open: bool,
-    /// Set while the plugin closes and immediately reopens the tab to relocate it;
-    /// swallows the resulting `tab-closed` event.
-    ignore_next_close: bool,
-    last_used: u64,
+    preview_failures: HashMap<String, Value>,
+    design_retries: HashSet<String>,
+    frames: Vec<(String, CachedPreviewFrame)>,
+}
+
+impl WindowState {
+    fn remember_frame(&mut self, path: &str, frame: Frame, design_context_skipped: bool) {
+        let key = preview_path_key(path);
+        self.frames.retain(|(path, _)| path != &key);
+        if frame.data.len() > 2 * 1024 * 1024 { return; }
+        if self.frames.len() == 4 { self.frames.remove(0); }
+        self.frames.push((key, CachedPreviewFrame { frame, design_context_skipped }));
+    }
 }
 
 struct Main {
@@ -254,10 +268,10 @@ struct Main {
     session_counter: u32,
     touch_counter: u64,
     builds: HashMap<String, BuildInfo>,
-    /// Per-window preview tab bookkeeping, keyed like `sessions`.
+    preview_targets: HashMap<String, PreviewTarget>,
+    preview_projects: HashMap<String, String>,
     windows: HashMap<String, WindowState>,
-    /// Global editor/preview layout preference, restored on activation.
-    preview_layout: PreviewLayout,
+    preview_idle_timer_active: bool,
     /// Cached CommunityToolkit.Mvvm generated members for editor assistance.
     mvvm: MvvmIndex,
     /// True after `preview.enabled` was observed as off: the previewer processes
@@ -280,8 +294,10 @@ impl Default for Main {
             session_counter: 0,
             touch_counter: 0,
             builds: HashMap::new(),
+            preview_targets: HashMap::new(),
+            preview_projects: HashMap::new(),
             windows: HashMap::new(),
-            preview_layout: PreviewLayout::Split,
+            preview_idle_timer_active: false,
             mvvm: MvvmIndex::default(),
             preview_disabled: false,
             pending_decompiles: Vec::new(),
@@ -295,19 +311,15 @@ impl Default for Main {
 /// Plugin setting (Settings › Plugins › Avalonia UI) that turns the live preview
 /// and all previewer processes off while keeping every other feature available.
 const PREVIEW_ENABLED_SETTING: &str = "preview.enabled";
-/// Context key published for the IDE (`when` clauses and a future host-side
-/// custom-editor wrapper): `plugin.kingxf.avalonia.previewEnabled`.
-const PREVIEW_ENABLED_CONTEXT: &str = "previewEnabled";
-
 fn preview_enabled() -> bool {
     host::setting_bool(PREVIEW_ENABLED_SETTING).unwrap_or(true)
 }
 
-/// Publishes whether the preview is on so the host can collapse the preview
-/// pane while the switch is off (once OpenIDEA supports it) and menu `when`
-/// clauses can test `plugin.kingxf.avalonia.previewEnabled`.
-fn publish_preview_context(enabled: bool) {
-    let _ = host::set_context(PREVIEW_ENABLED_CONTEXT, enabled);
+fn setting_integer(key: &str, default: u64, minimum: u64, maximum: u64) -> u64 {
+    host::setting_number(key)
+        .filter(|value| value.is_finite())
+        .map(|value| value.round().clamp(minimum as f64, maximum as f64) as u64)
+        .unwrap_or(default)
 }
 
 fn preview_disabled_notice() -> &'static str {
@@ -347,7 +359,7 @@ fn is_axaml(path: &str) -> bool {
 fn rel_in_project(project_dir: &str, path: &str) -> String {
     let dir = format!("{}/", norm(project_dir).trim_end_matches('/'));
     let p = norm(path);
-    if p.len() > dir.len() && p[..dir.len()].eq_ignore_ascii_case(&dir) {
+    if p.len() > dir.len() && p.get(..dir.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(&dir)) {
         format!("/{}", &p[dir.len()..])
     } else {
         format!("/{}", p.rsplit('/').next().unwrap_or(&p))
@@ -355,7 +367,9 @@ fn rel_in_project(project_dir: &str, path: &str) -> String {
 }
 
 fn base_name(path: &str) -> &str {
-    path.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(path)
+    path.rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(path)
 }
 
 /// Compares two paths from different host APIs, ignoring separator style and case.
@@ -363,9 +377,16 @@ fn same_path(a: &str, b: &str) -> bool {
     norm(a).eq_ignore_ascii_case(&norm(b))
 }
 
+fn preview_path_key(path: &str) -> String {
+    norm(path).to_ascii_lowercase()
+}
+
 /// Identifies the project window a previewer session belongs to.
 fn project_key(project: &Project) -> String {
-    project.root().map(|root| norm(&root).to_ascii_lowercase()).unwrap_or_default()
+    project
+        .root()
+        .map(|root| norm(&root).to_ascii_lowercase())
+        .unwrap_or_default()
 }
 
 /// True when `path` belongs to an open editor that is not the focused one.
@@ -381,12 +402,11 @@ fn active_axaml_from_editors() -> Option<String> {
         .map(|editor| editor.path)
 }
 
-fn post_file(path: &str) {
-    post_page(json!({ "op": "file", "name": base_name(path), "path": path }));
-}
-
-fn post_layout(layout: PreviewLayout) {
-    post_page(json!({ "op": "layout", "mode": layout.as_str() }));
+fn focused_axaml(ctx: &Invocation) -> Option<String> {
+    match ctx.editor() {
+        Some(editor) => Some(editor.path()).filter(|path| is_axaml(path)),
+        None => active_axaml_from_editors(),
+    }
 }
 
 fn tail(text: &str, max_chars: usize) -> String {
@@ -423,7 +443,11 @@ fn command_path(arg: Option<&str>) -> Option<String> {
         if let Some(path) = value.as_str() {
             return Some(path.to_string());
         }
-        if let Some(path) = value.as_array().and_then(|a| a.first()).and_then(Value::as_str) {
+        if let Some(path) = value
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+        {
             return Some(path.to_string());
         }
         return None;
@@ -465,7 +489,11 @@ fn resolve_target_dir(project: &Project, path: &str) -> Option<String> {
     }
 }
 
-fn target_dir_from(ctx: &Invocation, arg: Option<&str>, project: &Project) -> Result<String, Error> {
+fn target_dir_from(
+    ctx: &Invocation,
+    arg: Option<&str>,
+    project: &Project,
+) -> Result<String, Error> {
     // Right-clicking in the Project view puts the clicked file/folder into the
     // invocation; prefer it so a file open in another folder cannot redirect
     // the new view to the wrong directory.
@@ -510,7 +538,11 @@ fn extract_root_namespace(csproj: &str) -> Option<String> {
     let rest = &csproj[start..];
     let end = rest.find("</RootNamespace>")?;
     let value = rest[..end].trim();
-    if value.is_empty() { None } else { Some(value.to_string()) }
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
 }
 
 /// Expands the MSBuild property references commonly used in `RootNamespace`.
@@ -577,9 +609,7 @@ fn validate_class_name(name: &str) -> Result<(), Error> {
     let Some(first) = chars.next() else {
         return Err(Error::Failed("The name cannot be empty.".into()));
     };
-    if !(first.is_alphabetic() || first == '_')
-        || !chars.all(|c| c.is_alphanumeric() || c == '_')
-    {
+    if !(first.is_alphabetic() || first == '_') || !chars.all(|c| c.is_alphanumeric() || c == '_') {
         return Err(Error::Failed(
             "Use a C# identifier: letters, digits and '_', starting with a letter or '_'.".into(),
         ));
@@ -620,7 +650,12 @@ fn paired_file_contents(kind: &str, name: &str, namespace: &str) -> (String, Str
 /// Major version of the .NET SDK selected for `project` (it honours a
 /// `global.json` because the command runs in the project directory).
 fn dotnet_sdk_major(project: &Project) -> Option<u32> {
-    let out = host::run_command(&Command::new("dotnet").args(["--version"]), Some(project), None).ok()?;
+    let out = host::run_command(
+        &Command::new("dotnet").args(["--version"]),
+        Some(project),
+        None,
+    )
+    .ok()?;
     if out.status != Some(0) {
         return None;
     }
@@ -630,28 +665,36 @@ fn dotnet_sdk_major(project: &Project) -> Option<u32> {
 /// Installs the XAML language server once. Everything is best-effort: no
 // permission or .NET SDK means no failure of the plugin itself.
 fn ensure_axsg_lsp() {
-    let list = match host::run_command(&Command::new("dotnet").args(["tool", "list", "--global"]), None, None) {
+    let list = match host::run_command(
+        &Command::new("dotnet").args(["tool", "list", "--global"]),
+        None,
+        None,
+    ) {
         Ok(output) => output,
         Err(e) => {
-            host::log(LogLevel::Debug, &format!("Cannot check global .NET tools: {e}"));
+            host::log(
+                LogLevel::Debug,
+                &format!("Cannot check global .NET tools: {e}"),
+            );
             return;
         }
     };
     if list.status != Some(0) {
-        host::log(LogLevel::Debug, &format!("dotnet tool list failed: {}", tail(&list.stderr, 1000)));
+        host::log(
+            LogLevel::Debug,
+            &format!("dotnet tool list failed: {}", tail(&list.stderr, 1000)),
+        );
         return;
     }
-    if list.stdout.to_ascii_lowercase().contains("xamltocsharpgenerator.languageserver.tool") {
+    if list
+        .stdout
+        .to_ascii_lowercase()
+        .contains("xamltocsharpgenerator.languageserver.tool")
+    {
         return;
     }
     let output = match host::run_command(
-        &Command::new("dotnet").args([
-            "tool",
-            "install",
-            "--global",
-            LSP_PACKAGE,
-            "--prerelease",
-        ]),
+        &Command::new("dotnet").args(["tool", "install", "--global", LSP_PACKAGE, "--prerelease"]),
         None,
         None,
     ) {
@@ -804,13 +847,29 @@ fn token_column(raw: &str, token: &str) -> u32 {
         .unwrap_or(0)
 }
 
-fn member_with_position(name: String, detail: String, is_command: bool, line: u32, column: u32) -> MvvmMember {
-    MvvmMember { name, detail, is_command, line, column }
+fn member_with_position(
+    name: String,
+    detail: String,
+    is_command: bool,
+    line: u32,
+    column: u32,
+) -> MvvmMember {
+    MvvmMember {
+        name,
+        detail,
+        is_command,
+        line,
+        column,
+    }
 }
 
 fn type_declaration(raw: &str) -> Option<(String, u32)> {
     let line = raw.trim();
-    if line.starts_with("//") || line.starts_with('*') || line.starts_with('[') || line.starts_with("using ") {
+    if line.starts_with("//")
+        || line.starts_with('*')
+        || line.starts_with('[')
+        || line.starts_with("using ")
+    {
         return None;
     }
     let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -858,7 +917,11 @@ fn scan_mvvm(text: &str) -> MvvmSymbols {
             }
             continue;
         }
-        if line.is_empty() || line.starts_with("//") || line.starts_with("/*") || line.starts_with('*') {
+        if line.is_empty()
+            || line.starts_with("//")
+            || line.starts_with("/*")
+            || line.starts_with('*')
+        {
             continue;
         }
 
@@ -874,7 +937,10 @@ fn scan_mvvm(text: &str) -> MvvmSymbols {
             }
         }
 
-        if line.contains("partial class") || line.contains("partial record") || line.contains("partial struct") {
+        if line.contains("partial class")
+            || line.contains("partial record")
+            || line.contains("partial struct")
+        {
             symbols.partial_type = true;
         }
 
@@ -886,7 +952,9 @@ fn scan_mvvm(text: &str) -> MvvmSymbols {
             symbols.first_generator_line.get_or_insert(line_no);
             continue;
         }
-        if line.starts_with("[NotifyCanExecuteChangedFor") || line.starts_with("[NotifyPropertyChangedFor") {
+        if line.starts_with("[NotifyCanExecuteChangedFor")
+            || line.starts_with("[NotifyPropertyChangedFor")
+        {
             symbols.notified_commands.extend(names_in_nameof(line));
             continue;
         }
@@ -909,7 +977,11 @@ fn scan_mvvm(text: &str) -> MvvmSymbols {
                 let decl = decl.split('=').next().unwrap_or(decl).trim();
                 let tokens: Vec<&str> = decl.split_whitespace().collect();
                 if tokens.len() >= 2 {
-                    let field = tokens.last().unwrap().trim_end_matches('?').trim_start_matches("this.");
+                    let field = tokens
+                        .last()
+                        .unwrap()
+                        .trim_end_matches('?')
+                        .trim_start_matches("this.");
                     let ty = tokens[tokens.len() - 2].trim_end_matches('?');
                     let property = generated_property_name(field);
                     let column = token_column(raw, field);
@@ -965,7 +1037,9 @@ fn scan_mvvm(text: &str) -> MvvmSymbols {
         }
 
         // Handwritten command properties are valid binding targets too.
-        let visible = line.starts_with("public ") || line.starts_with("internal ") || line.starts_with("protected ");
+        let visible = line.starts_with("public ")
+            || line.starts_with("internal ")
+            || line.starts_with("protected ");
         if visible && (lower.contains("icommand") || lower.contains("irelaycommand")) {
             if let Some(name) = member_name(line) {
                 if name.ends_with("Command") {
@@ -993,7 +1067,9 @@ fn scan_mvvm(text: &str) -> MvvmSymbols {
             let head = head.split("=>").next().unwrap_or(head);
             let is_method = head.contains('(');
             let name = member_name(if is_method { head } else { line });
-            if let Some(name) = name.filter(|n| !n.is_empty() && n.chars().any(|c| c.is_alphanumeric() || c == '_')) {
+            if let Some(name) =
+                name.filter(|n| !n.is_empty() && n.chars().any(|c| c.is_alphanumeric() || c == '_'))
+            {
                 symbols.declarations.push(member_with_position(
                     name.clone(),
                     if is_method {
@@ -1044,7 +1120,9 @@ fn case_matching_filter(label: &str, typed: &str) -> Option<String> {
     }
     let mut label_chars = label.chars();
     for typed_char in typed.chars() {
-        let Some(label_char) = label_chars.next() else { return None };
+        let Some(label_char) = label_chars.next() else {
+            return None;
+        };
         if label_char.to_lowercase().ne(typed_char.to_lowercase()) {
             return None;
         }
@@ -1055,9 +1133,13 @@ fn case_matching_filter(label: &str, typed: &str) -> Option<String> {
 
 fn xaml_data_type(text: &str) -> Option<String> {
     for line in text.lines() {
-        let Some(i) = line.find("x:DataType=") else { continue };
+        let Some(i) = line.find("x:DataType=") else {
+            continue;
+        };
         let rest = &line[i + "x:DataType=".len()..];
-        let Some(quote) = rest.chars().next() else { continue };
+        let Some(quote) = rest.chars().next() else {
+            continue;
+        };
         if quote != '"' && quote != '\'' {
             continue;
         }
@@ -1073,12 +1155,19 @@ fn xaml_data_type(text: &str) -> Option<String> {
 
 fn simple_type_name(value: &str) -> String {
     let after_prefix = value.rsplit(':').next().unwrap_or(value);
-    after_prefix.rsplit('.').next().unwrap_or(after_prefix).to_string()
+    after_prefix
+        .rsplit('.')
+        .next()
+        .unwrap_or(after_prefix)
+        .to_string()
 }
 
 fn axaml_stem(path: &str) -> String {
     let name = base_name(path);
-    name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name).to_string()
+    name.rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(name)
+        .to_string()
 }
 
 fn utf16_len(text: &str) -> u32 {
@@ -1139,7 +1228,9 @@ fn attribute_value_at(line: &str, rel: usize) -> Option<(String, String)> {
     }
     let eq_part = line.get(..open_rel)?.trim_end();
     let attr_end = eq_part.strip_suffix('=')?.trim_end();
-    let attr_start = attr_end.rfind(|c: char| c.is_whitespace() || c == '<').map_or(0, |i| i + 1);
+    let attr_start = attr_end
+        .rfind(|c: char| c.is_whitespace() || c == '<')
+        .map_or(0, |i| i + 1);
     let attr = attr_end[attr_start..].trim();
     (!attr.is_empty()).then(|| (attr.to_string(), line[value_start..value_end].to_string()))
 }
@@ -1162,12 +1253,27 @@ fn find_identifier(line: &str, name: &str) -> Option<usize> {
     None
 }
 
-fn location_from_pos(path: &str, raw_line: &str, line_no: u32, byte_index: usize, len: usize) -> Location {
-    let column: u32 = raw_line[..byte_index].chars().map(|c| c.len_utf16() as u32).sum();
-    let width: u32 = raw_line[byte_index..byte_index + len].chars().map(|c| c.len_utf16() as u32).sum();
+fn location_from_pos(
+    path: &str,
+    raw_line: &str,
+    line_no: u32,
+    byte_index: usize,
+    len: usize,
+) -> Location {
+    let column: u32 = raw_line[..byte_index]
+        .chars()
+        .map(|c| c.len_utf16() as u32)
+        .sum();
+    let width: u32 = raw_line[byte_index..byte_index + len]
+        .chars()
+        .map(|c| c.len_utf16() as u32)
+        .sum();
     Location {
         path: path.to_string(),
-        range: Range::new(Position::new(line_no, column), Position::new(line_no, column + width)),
+        range: Range::new(
+            Position::new(line_no, column),
+            Position::new(line_no, column + width),
+        ),
     }
 }
 
@@ -1188,7 +1294,9 @@ fn find_csharp_member(text: &str, path: &str, name: &str, method_only: bool) -> 
         {
             continue;
         }
-        let Some(pos) = find_identifier(raw, name) else { continue };
+        let Some(pos) = find_identifier(raw, name) else {
+            continue;
+        };
         let after = raw[pos + name.len()..].trim_start();
         if after.starts_with('(') {
             let before = raw[..pos].trim_end();
@@ -1229,14 +1337,24 @@ fn read_project_text(project: &Project, path: &str) -> Option<String> {
 }
 
 fn find_element_or_key(text: &str, path: &str, name: &str, include_key: bool) -> Option<Location> {
-    let attrs: &[&str] = if include_key { &["x:Key", "Key", "x:Name", "Name"] } else { &["x:Name", "Name"] };
+    let attrs: &[&str] = if include_key {
+        &["x:Key", "Key", "x:Name", "Name"]
+    } else {
+        &["x:Name", "Name"]
+    };
     for (idx, raw) in text.lines().enumerate() {
         for attr in attrs {
             for quote in ['"', '\''] {
                 let pattern = format!("{attr}={quote}{name}{quote}");
                 if let Some(i) = raw.find(&pattern) {
                     let value_at = i + attr.len() + 2;
-                    return Some(location_from_pos(path, raw, idx as u32, value_at, name.len()));
+                    return Some(location_from_pos(
+                        path,
+                        raw,
+                        idx as u32,
+                        value_at,
+                        name.len(),
+                    ));
                 }
             }
         }
@@ -1244,19 +1362,13 @@ fn find_element_or_key(text: &str, path: &str, name: &str, include_key: bool) ->
     None
 }
 
+struct PreviewPage<'a>(&'a str);
 
-/// Posts a message to the preview web tab of the window the current plugin call
-/// belongs to (`post_tab_message` targets that window's tab with our key).
-fn post_page(payload: Value) {
-    let _ = host::post_tab_message(PREVIEW_TAB_ID, PREVIEW_TAB_KEY, &payload.to_string());
-}
-
-fn set_status(text: &str) {
-    post_page(json!({ "op": "status", "text": text }));
-}
-
-fn post_error(text: &str) {
-    post_page(json!({ "op": "error", "message": text }));
+impl PreviewPage<'_> {
+    fn post(&self, mut payload: Value) {
+        payload["client"] = json!(self.0);
+        let _ = host::post_view_message(PREVIEW_EDITOR_ID, &payload.to_string());
+    }
 }
 
 /// Explains why the bridge process ended, including its stderr tail and a
@@ -1269,7 +1381,8 @@ fn previewer_exited_message(code: i64, stderr: &str) -> String {
         message.push_str(&tail(details, 1200));
     }
     let lower = details.to_ascii_lowercase();
-    if lower.contains("microsoft.netcore.app") || lower.contains("you must install or update .net") {
+    if lower.contains("microsoft.netcore.app") || lower.contains("you must install or update .net")
+    {
         message.push_str("\nAvalonia Preview requires the .NET 10 runtime or newer; install the .NET 10 SDK and restart OpenIDEA.");
     }
     message
@@ -1285,10 +1398,13 @@ fn bridge_dir() -> Result<String, Error> {
 fn ensure_tool_files(dir: &str, files: &[(&str, &[u8])], what: &str) -> Result<(), Error> {
     for (name, bytes) in files {
         let path = join(dir, name);
-        let up_to_date = host::fs::read_bytes(&path).map(|b| b.as_slice() == *bytes).unwrap_or(false);
+        let up_to_date = host::fs::read_bytes(&path)
+            .map(|b| b.as_slice() == *bytes)
+            .unwrap_or(false);
         if !up_to_date {
-            host::fs::write_bytes(&path, bytes)
-                .map_err(|e| Error::Failed(format!("Cannot write the embedded {what} file {path}: {e}")))?;
+            host::fs::write_bytes(&path, bytes).map_err(|e| {
+                Error::Failed(format!("Cannot write the embedded {what} file {path}: {e}"))
+            })?;
         }
     }
     Ok(())
@@ -1308,20 +1424,51 @@ fn decompile_index_path() -> Option<String> {
 }
 
 fn load_decompile_index() -> HashMap<String, CachedLocation> {
-    let Some(path) = decompile_index_path() else { return HashMap::new() };
-    host::fs::read_file(&path)
+    let Some(path) = decompile_index_path() else {
+        return HashMap::new();
+    };
+    let mut index: HashMap<String, CachedLocation> = host::fs::read_file(&path)
         .ok()
         .and_then(|text| serde_json::from_str::<HashMap<String, CachedLocation>>(&text).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    index.retain(|_, location| base_name(&location.path).starts_with(DOCUMENTED_SOURCE_PREFIX));
+    index
+}
+
+/// Records one step of the Go to Definition pipeline in the IDE log and in
+/// `decompile-trace.log` (plugin directory) so silent failures can be
+/// diagnosed from the user's machine.
+fn decompile_trace(message: &str) {
+    host::log(
+        LogLevel::Info,
+        &format!("kingxf.avalonia decompile: {message}"),
+    );
+    let Ok(dir) = host::fs::plugin_dir() else {
+        return;
+    };
+    let path = join(&dir, "decompile-trace.log");
+    let mut buffer = host::fs::read_file(&path).unwrap_or_default();
+    if buffer.len() > 24_000 {
+        buffer.clear();
+    }
+    buffer.push_str(message);
+    buffer.push('\n');
+    let _ = host::fs::write_file(&path, &buffer);
 }
 
 fn decompiled_file_path(type_full: &str) -> Option<String> {
     let dir = host::fs::plugin_dir().ok()?;
     let safe: String = type_full
         .chars()
-        .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    Some(join(&dir, &format!("AvaloniaDecompiled-{safe}.cs")))
+    Some(join(&dir, &format!("{DOCUMENTED_SOURCE_PREFIX}{safe}.cs")))
 }
 
 fn find_ident_token_ci(line: &str, token: &str) -> Option<usize> {
@@ -1334,7 +1481,10 @@ fn find_ident_token_ci(line: &str, token: &str) -> Option<usize> {
     while let Some(rel) = hay[from..].find(&needle) {
         let start = from + rel;
         let end = start + needle.len();
-        let before_ok = line[..start].chars().next_back().is_none_or(|c| !is_ident(c));
+        let before_ok = line[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident(c));
         let after_ok = line[end..].chars().next().is_none_or(|c| !is_ident(c));
         if before_ok && after_ok {
             return Some(start);
@@ -1345,7 +1495,10 @@ fn find_ident_token_ci(line: &str, token: &str) -> Option<usize> {
 }
 
 fn utf16_col(line: &str, byte_index: usize) -> u32 {
-    line[..byte_index].chars().map(|c| c.len_utf16() as u32).sum()
+    line[..byte_index]
+        .chars()
+        .map(|c| c.len_utf16() as u32)
+        .sum()
 }
 
 fn find_type_decl_line(lines: &[&str], short_name: &str) -> Option<(u32, u32)> {
@@ -1355,8 +1508,12 @@ fn find_type_decl_line(lines: &[&str], short_name: &str) -> Option<(u32, u32)> {
             continue;
         }
         for keyword in [" class ", " struct ", " interface ", " enum ", " record "] {
-            let Some(kw_at) = line.find(keyword) else { continue };
-            let Some(pos) = find_ident_token_ci(line, short_name) else { continue };
+            let Some(kw_at) = line.find(keyword) else {
+                continue;
+            };
+            let Some(pos) = find_ident_token_ci(line, short_name) else {
+                continue;
+            };
             if pos > kw_at {
                 return Some((idx as u32, utf16_col(line, pos)));
             }
@@ -1369,26 +1526,44 @@ fn find_member_decl_line(lines: &[&str], member: &str) -> Option<(u32, u32)> {
     let mut best: Option<(i32, u32, u32)> = None;
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("//") || trimmed.starts_with('[') || trimmed.starts_with("using ")
+        if trimmed.starts_with("//")
+            || trimmed.starts_with('[')
+            || trimmed.starts_with("using ")
             || trimmed.starts_with("namespace ")
         {
             continue;
         }
-        let Some(pos) = find_ident_token_ci(line, member) else { continue };
+        let Some(pos) = find_ident_token_ci(line, member) else {
+            continue;
+        };
         let mut score = 0;
-        if line.contains("public ") || line.contains("protected ") || line.contains("internal ") || line.contains("private ") {
+        if line.contains("public ")
+            || line.contains("protected ")
+            || line.contains("internal ")
+            || line.contains("private ")
+        {
             score += 3;
         }
-        if line[..pos].chars().next_back().is_some_and(char::is_whitespace) {
-            score += 2;
-        }
-        let after = &line[pos + member.len()..];
-        if after.starts_with(' ') || after.starts_with('(') || after.starts_with('{') || after.starts_with("=>")
-            || after.starts_with(';') || after.starts_with('<') || after.starts_with(':')
+        if line[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
         {
             score += 2;
         }
-        if line.contains("return ") || line.trim_start().starts_with("if ") || line.contains("new ") {
+        let after = &line[pos + member.len()..];
+        if after.starts_with(' ')
+            || after.starts_with('(')
+            || after.starts_with('{')
+            || after.starts_with("=>")
+            || after.starts_with(';')
+            || after.starts_with('<')
+            || after.starts_with(':')
+        {
+            score += 2;
+        }
+        if line.contains("return ") || line.trim_start().starts_with("if ") || line.contains("new ")
+        {
             score -= 3;
         }
         let col = utf16_col(line, pos);
@@ -1399,7 +1574,11 @@ fn find_member_decl_line(lines: &[&str], member: &str) -> Option<(u32, u32)> {
     best.map(|(_, line, col)| (line, col))
 }
 
-fn decompiled_location(type_full: &str, type_short: &str, member: Option<&str>) -> Option<Location> {
+fn decompiled_location(
+    type_full: &str,
+    type_short: &str,
+    member: Option<&str>,
+) -> Option<Location> {
     if type_full.contains('+') || type_full.contains('/') {
         return None;
     }
@@ -1425,6 +1604,122 @@ fn decompiled_location(type_full: &str, type_short: &str, member: Option<&str>) 
     })
 }
 
+/// Parses the XAML tag name or attribute name under the caret and returns the
+/// decompilation key (`T|<Type>` or `M|<Owner>|<Member>`) and request kind.
+/// Only tag names and attribute names (`Spacing` in `Spacing="0"`) qualify;
+/// attribute values, markup extensions and `x:`/`mc:`/`d:` attributes do not.
+fn decompiled_xaml_target(
+    text: &str,
+    word_start: usize,
+    word: &str,
+) -> Option<(String, DecompileKind)> {
+    let before_word = text.get(..word_start)?;
+    let lt = before_word.rfind('<')?;
+    if before_word.rfind('>').is_some_and(|gt| gt > lt) {
+        return None;
+    }
+    let tag_start = lt + 1;
+    let region = text.get(tag_start..)?;
+    let leading = region.len() - region.trim_start().len();
+    let name_start = tag_start + leading;
+    let rest = text.get(name_start..)?;
+    if rest.starts_with('/') || rest.starts_with('!') || rest.starts_with('?') {
+        return None;
+    }
+    let name_len = rest
+        .char_indices()
+        .take_while(|(_, c)| c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
+        .last()
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    if name_len == 0 {
+        return None;
+    }
+    let tag_qname = &text[name_start..name_start + name_len];
+    if word_start >= name_start && word_start < name_start + name_len {
+        let short = tag_qname.rsplit(':').next().unwrap_or(tag_qname);
+        return Some((
+            format!("T|{short}"),
+            DecompileKind::Type {
+                name: short.to_string(),
+            },
+        ));
+    }
+
+    // Attribute name under the caret inside the current tag.
+    let mut token_start = word_start;
+    while token_start > tag_start {
+        let Some(prev) = text[..token_start].chars().next_back() else {
+            break;
+        };
+        if prev.is_whitespace() || prev == '<' {
+            break;
+        }
+        token_start -= prev.len_utf8();
+    }
+    if token_start < name_start + name_len {
+        return None;
+    }
+    let mut token_end = word_start;
+    while token_end < text.len() {
+        let Some(ch) = text[token_end..].chars().next() else {
+            break;
+        };
+        if ch.is_whitespace() || matches!(ch, '=' | '>' | '<' | '/' | '"' | '\'') {
+            break;
+        }
+        token_end += ch.len_utf8();
+    }
+    let token = text.get(token_start..token_end)?;
+    if token.contains('{') || token.contains('"') || token.contains('\'') || token.starts_with('/')
+    {
+        return None;
+    }
+    let after = text.get(token_end..)?.trim_start();
+    if !after.starts_with('=') {
+        return None;
+    }
+
+    let owner_short = tag_qname.rsplit(':').next().unwrap_or(tag_qname);
+    if let Some(dot) = token.rfind('.') {
+        let owner = &token[..dot];
+        let member = &token[dot + 1..];
+        let dot_abs = token_start + dot;
+        if word_start + word.len() <= dot_abs {
+            let owner_short = owner.rsplit(':').next().unwrap_or(owner);
+            return Some((
+                format!("T|{owner_short}"),
+                DecompileKind::Type {
+                    name: owner_short.to_string(),
+                },
+            ));
+        }
+        if owner.starts_with("x:") || owner.starts_with("mc:") || owner.starts_with("d:") {
+            return None;
+        }
+        let owner_short = owner.rsplit(':').next().unwrap_or(owner);
+        return Some((
+            format!("M|{owner_short}|{member}"),
+            DecompileKind::Member {
+                owner: owner_short.to_string(),
+                member: member.to_string(),
+            },
+        ));
+    }
+    if let Some((prefix, _)) = token.split_once(':') {
+        if matches!(prefix, "x" | "mc" | "d" | "design" | "xmlns" | "xml") {
+            return None;
+        }
+    }
+    Some((
+        format!("M|{owner_short}|{token}"),
+        DecompileKind::Member {
+            owner: owner_short.to_string(),
+            member: token.to_string(),
+        },
+    ))
+}
+
 fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let start = xml.find(&open)? + open.len();
@@ -1433,30 +1728,56 @@ fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
-/// Picks the .csproj whose directory is the closest ancestor of the XAML file.
 fn find_csproj(project: &Project, xaml_path: &str) -> Result<String, Error> {
-    let x = norm(xaml_path).to_ascii_lowercase();
-    let mut best: Option<(usize, String)> = None;
-    for csproj in project.find_files("**/*.csproj", 500)? {
-        let dir = norm(parent_dir(&csproj)).trim_end_matches('/').to_ascii_lowercase();
-        if dir.is_empty() {
-            continue;
+    let root = norm(&project.root()?);
+    let root_prefix = format!("{}/", root.trim_end_matches('/'));
+    let path = norm(xaml_path);
+    let relative = path.get(..root_prefix.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(&root_prefix))
+        .and_then(|_| path.get(root_prefix.len()..))
+        .filter(|relative| !relative.is_empty() && !relative.split('/').any(|part| matches!(part, "" | "." | "..")))
+        .ok_or_else(|| Error::Failed(format!("{xaml_path} is not inside the open workspace {root}. Open the folder containing the Avalonia project and this file.")))?;
+
+    let mut dir = parent_dir(relative);
+    loop {
+        let absolute_dir = if dir.is_empty() {
+            root.trim_end_matches('/').to_string()
+        } else {
+            join(&root, dir)
+        };
+        let dir_name = base_name(&absolute_dir);
+        if !dir_name.is_empty() && !dir_name.ends_with(':') {
+            let candidate = join(&absolute_dir, &format!("{dir_name}.csproj"));
+            if project.stat(&candidate).is_ok_and(|stat| stat.kind == FileKind::File) {
+                return Ok(candidate);
+            }
         }
-        let prefix = format!("{dir}/");
-        if x.starts_with(&prefix) && best.as_ref().is_none_or(|(len, _)| prefix.len() > *len) {
-            best = Some((prefix.len(), csproj));
+
+        let glob_dir = dir.replace('[', "[[]").replace('?', "[?]").replace('*', "[*]")
+            .replace('{', "[{]").replace('}', "[}]");
+        let glob = if dir.is_empty() { "*.csproj".into() } else { format!("{glob_dir}/*.csproj") };
+        let mut matches = project.find_files(&glob, 64)?.into_iter()
+            .filter(|candidate| same_path(parent_dir(candidate), &absolute_dir));
+        if let Some(first) = matches.next() {
+            if let Some(second) = matches.next() {
+                return Err(Error::Failed(format!("Multiple .csproj files can own {xaml_path}: {} and {}. The preview cannot select one safely.", base_name(&first), base_name(&second))));
+            }
+            return Ok(first);
         }
+        if dir.is_empty() { break; }
+        dir = parent_dir(dir);
     }
-    best.map(|(_, c)| c)
-        .ok_or_else(|| Error::Failed(format!("No .csproj file contains {xaml_path}. Open the Avalonia project folder.")))
+    Err(Error::Failed(format!("No .csproj was found from {xaml_path} up to workspace {root}. Open the folder containing the Avalonia .csproj, and check that it is visible to the workspace.")))
 }
 
-/// Parses the JSON printed by `dotnet build --getProperty:...`.
+/// Parses the JSON printed by property-only MSBuild evaluation.
 fn parse_props(stdout: &str, csproj: &str) -> Result<BuildInfo, String> {
     let start = stdout.find('{').ok_or("no JSON in the MSBuild output")?;
     let end = stdout.rfind('}').ok_or("no JSON in the MSBuild output")?;
     let value: Value = serde_json::from_str(&stdout[start..=end]).map_err(|e| e.to_string())?;
-    let props = value.get("Properties").ok_or("the MSBuild output has no Properties object")?;
+    let props = value
+        .get("Properties")
+        .ok_or("the MSBuild output has no Properties object")?;
     let get = |key: &str| {
         props
             .get(key)
@@ -1465,56 +1786,89 @@ fn parse_props(stdout: &str, csproj: &str) -> Result<BuildInfo, String> {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    let target_path = get("TargetPath").ok_or("TargetPath is empty")?;
-    let host_app = get("AvaloniaPreviewerNetCoreToolPath").ok_or_else(|| {
-        format!(
-            "{} does not look like an Avalonia project: the AvaloniaPreviewerNetCoreToolPath MSBuild property is empty. \
-             Reference the Avalonia package (11 or newer) and restore it.",
-            parent_dir(csproj)
-        )
-    })?;
-    Ok(BuildInfo { target_path, host_app })
+    let target_path = get("TargetPath").ok_or_else(|| format!("TargetPath is empty for {csproj}"))?;
+    let host_app = get("AvaloniaPreviewerNetCoreToolPath").unwrap_or_default();
+    Ok(BuildInfo {
+        target_path,
+        host_app,
+        executable: get("OutputType").is_some_and(|kind| matches!(kind.as_str(), "Exe" | "WinExe")),
+    })
 }
 
-/// Builds the project and reads the paths the previewer needs.
 fn build_info(project: &Project, csproj: &str) -> Result<BuildInfo, Error> {
-    let task = host::begin_task("Building Avalonia project", false);
-    task.report(0, None, Some("dotnet build"));
-    let out = host::run_command(
-        &Command::new("dotnet").args(["build", csproj, "-c", "Debug", "--nologo", "-v:q"]),
-        Some(project),
-        None,
-    )?;
-    if out.status != Some(0) {
-        let code = out.status.map(|c| c.to_string()).unwrap_or_else(|| "signal".into());
-        return Err(Error::Failed(format!(
-            "dotnet build failed (exit {code}):\n{}",
-            tail(&format!("{}{}", out.stdout, out.stderr), 4000)
-        )));
-    }
-    task.report(1, None, Some("reading MSBuild properties"));
     let out = host::run_command(
         &Command::new("dotnet").args([
-            "build",
+            "msbuild",
             csproj,
-            "-c",
-            "Debug",
-            "--nologo",
-            "--no-restore",
-            "--getProperty:TargetPath",
-            "--getProperty:AvaloniaPreviewerNetCoreToolPath",
+            "-nologo",
+            "-p:Configuration=Debug",
+            "-getProperty:TargetPath,AvaloniaPreviewerNetCoreToolPath,OutputType",
         ]),
         Some(project),
         None,
     )?;
     parse_props(&out.stdout, csproj).map_err(|e| {
-        Error::Failed(format!("{e}\n{}", tail(&format!("{}{}", out.stdout, out.stderr), 3000)))
+        Error::Failed(format!(
+            "{e}\n{}",
+            tail(&format!("{}{}", out.stdout, out.stderr), 3000)
+        ))
     })
 }
 
-fn send_update(session: &mut Session, text: &str, rel: &str) -> Result<(), Error> {
-    let message = json!({ "op": "update", "xaml": text, "xamlRel": rel });
-    session.child.write(&message.to_string())
+fn reference_includes(project_xml: &str) -> impl Iterator<Item = &str> {
+    project_xml.split("<ProjectReference").skip(1).filter_map(|node| {
+        let tag = node.split_once('>')?.0;
+        let include = tag.split_once("Include")?.1.trim_start().strip_prefix('=')?.trim_start();
+        let quote = include.chars().next().filter(|quote| matches!(quote, '\'' | '"'))?;
+        Some(include[1..].split_once(quote)?.0)
+    })
+}
+
+fn normalized_reference(project_file: &str, reference: &str) -> String {
+    let reference = norm(reference);
+    let path = if reference.starts_with('/') || reference.as_bytes().get(1) == Some(&b':') {
+        reference
+    } else {
+        join(parent_dir(project_file), &reference)
+    };
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "." => {}
+            ".." => { parts.pop(); }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+fn preview_startup_project(project: &Project, library: &str) -> Result<String, Error> {
+    let mut candidates: Vec<String> = project.find_files("**/*.csproj", 500)?.into_iter().filter(|path| {
+        !same_path(path, library) && project.read_file(path).is_ok_and(|xml| {
+            xml_tag_text(&xml, "OutputType").is_some_and(|kind| matches!(kind.as_str(), "Exe" | "WinExe"))
+                && reference_includes(&xml).any(|reference| same_path(&normalized_reference(path, reference), library))
+        })
+    }).collect();
+    if candidates.len() == 1 {
+        return Ok(candidates.pop().unwrap());
+    }
+    Err(Error::Failed(if candidates.is_empty() {
+        format!("{} is a class library. Open a workspace containing an Avalonia desktop executable that directly references it, then click Retry.", base_name(library))
+    } else {
+        format!("Multiple executable projects reference {}: {}. Open a workspace containing just the intended Avalonia startup project and its library, then click Retry.", base_name(library), candidates.join(", "))
+    }))
+}
+
+fn send_update(session: &mut Session, text: &str, rel: &str, retry_design: bool, skip_design_context: Option<&str>) -> Result<(), Error> {
+    let message = json!({ "op": "update", "xaml": text, "xamlRel": rel, "retryDesign": retry_design,
+        "skipDesignContext": skip_design_context });
+    session.child.write(&format!("{message}\n"))?;
+    session.waiting_since = Some(Instant::now());
+    Ok(())
+}
+
+fn is_unresolved_compiled_binding(message: &str) -> bool {
+    message.contains("Unable to resolve property or method of name") && message.contains(" on type ")
 }
 
 /// Adds `[editor.completion] matchCase = false` to a project settings file,
@@ -1580,7 +1934,7 @@ fn apply_case_insensitive_completion_to_open_projects() {
         }
     }
     if !changed.is_empty() {
-        let chinese = host::locale().to_ascii_lowercase().starts_with("zh");
+        let chinese = chinese_ui();
         let body = if chinese {
             format!(
                 "已为 Avalonia 项目开启不区分大小写的代码补全（.openidea/settings.toml 中 editor.completion.matchCase = false）：\n{}",
@@ -1601,20 +1955,6 @@ impl Main {
         self.sessions.remove(key);
     }
 
-    fn stop_all_sessions(&mut self) {
-        self.sessions.clear();
-    }
-
-    fn touch_window(&mut self, key: &str, project: &Project) -> &mut WindowState {
-        self.touch_counter += 1;
-        let stamp = self.touch_counter;
-        let root = project.root().unwrap_or_default();
-        let state = self.windows.entry(key.to_string()).or_default();
-        state.project_root = root;
-        state.last_used = stamp;
-        state
-    }
-
     /// Stops every previewer process and build cache while the preview setting is off.
     fn enter_preview_disabled(&mut self) {
         if !self.sessions.is_empty() {
@@ -1623,42 +1963,43 @@ impl Main {
         if !self.preview_disabled {
             self.preview_disabled = true;
             self.builds.clear();
+            self.preview_targets.clear();
+            self.preview_projects.clear();
+            for window in self.windows.values_mut() {
+                window.frames.clear();
+            }
         }
     }
 
     fn start_session(
         &mut self,
-        ctx: &Invocation,
+        project: &Project,
         key: &str,
         xaml_path: &str,
         csproj: &str,
-        version: u64,
-        text: &str,
+        target: &PreviewTarget,
+        outputs: [FileStat; 4],
     ) -> Result<(), Error> {
-        let project = ctx.project().ok_or_else(|| Error::Failed("Open a folder to preview Avalonia XAML.".into()))?;
-        let info = match self.builds.get(csproj) {
-            Some(info) => info.clone(),
-            None => {
-                let info = build_info(&project, csproj)?;
-                self.builds.insert(csproj.to_string(), info.clone());
-                info
-            }
-        };
         let dir = bridge_dir()?;
         ensure_bridge(&dir)?;
 
         self.session_counter += 1;
         self.touch_counter += 1;
-        let session_dir = join(&host::fs::plugin_dir()?, &format!("session-{}", self.session_counter));
+        let session_dir = join(
+            &host::fs::plugin_dir()?,
+            &format!("session-{}", self.session_counter),
+        );
         let project_dir = parent_dir(csproj).to_string();
         let rel = rel_in_project(&project_dir, xaml_path);
         let bridge = join(&dir, "AvaloniaPreviewBridge.dll");
         let cmd = Command::new("dotnet").args([
             bridge.as_str(),
             "--host-app",
-            info.host_app.as_str(),
+            target.startup.host_app.as_str(),
             "--app",
-            info.target_path.as_str(),
+            target.startup.target_path.as_str(),
+            "--xaml-assembly",
+            target.xaml_assembly.as_str(),
             "--xaml",
             xaml_path,
             "--project-dir",
@@ -1668,20 +2009,26 @@ impl Main {
             "--session-dir",
             session_dir.as_str(),
         ]);
-        let child = host::start(&cmd, Some(&project))?;
-        let mut session = Session {
+        let child = host::start(&cmd, Some(project))?;
+        let session = Session {
             xaml_path: xaml_path.to_string(),
+            csproj: csproj.to_string(),
             project_dir,
             session_dir,
             child,
             buf: String::new(),
             stderr_tail: String::new(),
             version: None,
-            last_frame: None,
+            pending_edit: None,
+            waiting_since: None,
+            outputs,
+            output_check: Instant::now(),
+            output_change: None,
+            design_context_skipped: false,
+            design_fallbacks: HashMap::new(),
+            last_poll: Instant::now(),
             last_used: self.touch_counter,
         };
-        send_update(&mut session, text, &rel)?;
-        session.version = Some(version);
         // Drop previewers of project windows that have been closed, then keep at
         // most four recently used project sessions alive.
         if let Ok(projects) = host::projects() {
@@ -1690,170 +2037,81 @@ impl Main {
                 .filter_map(|project| project.root().ok())
                 .map(|root| norm(&root).to_ascii_lowercase())
                 .collect();
-            self.sessions.retain(|session_key, _| open.contains(session_key));
+            self.sessions
+                .retain(|session_key, _| open.contains(session_key));
         }
         while self.sessions.len() >= 4 {
-            let Some(oldest) = self.sessions.iter().min_by_key(|(_, s)| s.last_used).map(|(k, _)| k.clone()) else {
+            let Some(oldest) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(k, _)| k.clone())
+            else {
                 break;
             };
             self.sessions.remove(&oldest);
         }
         self.sessions.insert(key.to_string(), session);
-        post_file(xaml_path);
-        post_page(json!({ "op": "clear" }));
-        post_layout(self.preview_layout);
-        set_status("Starting the Avalonia previewer…");
         Ok(())
     }
 
-    fn place_preview_tab(&mut self, key: &str, path: &str, placement: TabPlacement, focus: bool) {
-        let mut tab = WebTab::new(PREVIEW_TAB_ID, PREVIEW_TAB_KEY, PREVIEW_TAB_TITLE);
-        tab.icon = Some("icons/avalonia.svg".into());
-        tab.params = Some(json!({ "path": path }).to_string());
-        tab.focus = focus;
-        tab.placement = placement;
-        match host::open_web_tab(&tab) {
-            Ok(()) => {
-                if let Some(state) = self.windows.get_mut(key) {
-                    state.preview_open = true;
-                }
-                post_page(json!({ "op": "wake" }));
-            }
-            Err(e) => host::log(LogLevel::Debug, &format!("cannot open the preview tab: {e}")),
+    fn preview_project(&mut self, project: &Project, path: &str) -> Result<String, Error> {
+        let path_key = preview_path_key(path);
+        if let Some(csproj) = self.preview_projects.get(&path_key) {
+            return Ok(csproj.clone());
         }
+        let csproj = find_csproj(project, path)?;
+        self.preview_projects.insert(path_key, csproj.clone());
+        Ok(csproj)
     }
 
-    /// Closes the preview tab of one window. `swallow_close_event` is used when the
-    /// tab is immediately reopened in another editor group.
-    fn close_preview_tab(&mut self, key: &str, swallow_close_event: bool) {
-        if let Some(state) = self.windows.get_mut(key) {
-            if state.preview_open && swallow_close_event {
-                state.ignore_next_close = true;
-            }
-            state.preview_open = false;
+    fn preview_target(&mut self, project: &Project, csproj: &str) -> Result<PreviewTarget, Error> {
+        if let Some(target) = self.preview_targets.get(csproj) {
+            return Ok(target.clone());
         }
-        let _ = host::close_web_tab(PREVIEW_TAB_ID, PREVIEW_TAB_KEY);
-    }
-
-    fn open_or_follow_preview_tab(&mut self, key: &str, path: &str, focus: bool) {
-        let state = self.windows.get(key);
-        let is_open = state.is_some_and(|s| s.preview_open);
-        match self.preview_layout {
-            PreviewLayout::EditorOnly => {}
-            PreviewLayout::Split => {
-                if is_open && !focus {
-                    // The tab stays in the right group; only its document changed.
-                    let patch = WebTabPatch {
-                        params: Some(json!({ "path": path }).to_string()),
-                        ..WebTabPatch::default()
-                    };
-                    let _ = host::update_web_tab(PREVIEW_TAB_ID, PREVIEW_TAB_KEY, &patch);
-                    post_page(json!({ "op": "wake" }));
-                } else {
-                    self.place_preview_tab(key, path, TabPlacement::BesideRight, focus);
-                }
-            }
-            PreviewLayout::PreviewOnly => {
-                self.place_preview_tab(key, path, TabPlacement::Active, true);
-            }
-        }
-    }
-
-    /// Applies and persists a layout choice for the invoking window. Changing between
-    /// Editor+Preview and Preview Only moves the preview tab between the right group
-    /// and the active editor group.
-    fn apply_preview_layout(&mut self, ctx: &Invocation, layout: PreviewLayout) {
-        let previous = self.preview_layout;
-        self.preview_layout = layout;
-        save_preview_layout(layout);
-        let Some(project) = ctx.project() else { return };
-        let key = project_key(&project);
-        let mut active = self
-            .windows
-            .get(&key)
-            .and_then(|state| state.active_xaml.clone())
-            .or_else(|| ctx.editor().filter(|editor| is_axaml(&editor.path())).map(|editor| editor.path()))
-            .or_else(active_axaml_from_editors);
-        if let Some(editor) = ctx.editor() {
-            if is_axaml(&editor.path()) {
-                active = Some(editor.path());
-            }
-        }
-        {
-            let state = self.touch_window(&key, &project);
-            if let Some(path) = &active {
-                state.active_xaml = Some(path.clone());
-            }
-        }
-        if layout == PreviewLayout::EditorOnly {
-            self.close_preview_tab(&key, false);
-            self.stop_session(&key);
-            return;
-        }
-        if !preview_enabled() {
-            publish_preview_context(false);
-            self.enter_preview_disabled();
-            self.close_preview_tab(&key, false);
-            self.stop_all_sessions();
-            return;
-        }
-        let Some(path) = active else {
-            return;
+        let info = self.preview_build(project, csproj)?;
+        let startup_project = if info.executable { csproj.to_string() } else { preview_startup_project(project, csproj)? };
+        let startup = self.preview_build(project, &startup_project)?;
+        let target = PreviewTarget {
+            xaml_assembly: join(parent_dir(&startup.target_path), base_name(&info.target_path)),
+            startup,
+            startup_project,
         };
-        if previous == layout {
-            self.open_or_follow_preview_tab(&key, &path, layout == PreviewLayout::PreviewOnly);
-            return;
+        self.preview_targets.insert(csproj.to_string(), target.clone());
+        Ok(target)
+    }
+
+    fn preview_build(&mut self, project: &Project, csproj: &str) -> Result<BuildInfo, Error> {
+        if let Some(info) = self.builds.get(csproj) {
+            return Ok(info.clone());
         }
-        let is_open = self.windows.get(&key).is_some_and(|state| state.preview_open);
-        match (previous, layout) {
-            (PreviewLayout::PreviewOnly, PreviewLayout::Split) => {
-                // `BesideRight` relocates the existing preview tab into the right group.
-                self.place_preview_tab(&key, &path, TabPlacement::BesideRight, false);
-            }
-            (PreviewLayout::Split, PreviewLayout::PreviewOnly) if is_open => {
-                // Close the right-group tab so the active group falls back to the editor,
-                // then reopen the preview in that group (full width) once the close has been
-                // processed by the IDE.
-                self.close_preview_tab(&key, true);
-                let _ = host::schedule(PREVIEW_RELAYOUT_TIMER, 250);
-            }
-            _ => {
-                self.open_or_follow_preview_tab(&key, &path, layout == PreviewLayout::PreviewOnly);
-            }
-        }
+        let info = build_info(project, csproj)?;
+        self.builds.insert(csproj.to_string(), info.clone());
+        Ok(info)
     }
 
     fn on_active_editor(&mut self, project: &Project, path: &str) {
-        if !is_axaml(path) {
-            return;
-        }
-        let key = project_key(project);
-        {
-            let state = self.touch_window(&key, project);
-            state.active_xaml = Some(path.to_string());
-        }
+        self.windows.entry(project_key(project)).or_default().active_xaml = Some(path.to_string());
         self.arm_decompile_timer();
-        if !preview_enabled() {
-            publish_preview_context(false);
-            self.enter_preview_disabled();
-            self.close_preview_tab(&key, false);
-            return;
+    }
+
+    fn on_non_axaml_editor(&mut self, project: &Project) {
+        let key = project_key(project);
+        self.windows.entry(key.clone()).or_default().active_xaml = None;
+        self.stop_session(&key);
+    }
+
+    fn arm_preview_idle_timer(&mut self) {
+        if !self.preview_idle_timer_active && !self.sessions.is_empty() {
+            self.preview_idle_timer_active = host::schedule(PREVIEW_IDLE_TIMER, 1000).is_ok();
         }
-        publish_preview_context(true);
-        if self.preview_disabled {
-            self.preview_disabled = false;
-            self.builds.clear();
-        }
-        match self.preview_layout {
-            PreviewLayout::EditorOnly => {
-                if self.windows.get(&key).is_some_and(|state| state.preview_open) {
-                    self.close_preview_tab(&key, false);
-                    self.stop_session(&key);
-                }
-            }
-            PreviewLayout::Split => self.open_or_follow_preview_tab(&key, path, false),
-            PreviewLayout::PreviewOnly => self.open_or_follow_preview_tab(&key, path, true),
-        }
+    }
+
+    fn reap_idle_previewers(&mut self) {
+        self.preview_idle_timer_active = false;
+        let idle_timeout = setting_integer(PREVIEW_IDLE_TIMEOUT_SETTING, 5, 1, 120);
+        self.sessions.retain(|_, session| session.last_poll.elapsed() < Duration::from_secs(idle_timeout));
+        self.arm_preview_idle_timer();
     }
 
     /// Reads any open project document (including unsaved edits) for `path`.
@@ -1865,61 +2123,102 @@ impl Main {
         Ok((doc.version, doc.text))
     }
 
-    /// Polls the bridge for the preview tab's current document: drains bridge
-    /// events, pushes changed XAML, forwards errors and the newest frame.
-    fn poll_preview(&mut self, ctx: &Invocation, key: &str, project: &Project, path: &str) {
-        let (version, text) = match Self::read_document(project, path) {
+    fn preview_failure(&self, key: &str, path: &str) -> Option<&Value> {
+        self.windows.get(key)?.preview_failures.get(&preview_path_key(path))
+    }
+
+    fn fail_preview(&mut self, key: &str, path: &str, error: Value) {
+        self.windows.entry(key.to_string()).or_default().preview_failures.insert(preview_path_key(path), error);
+    }
+
+    fn reset_preview(&mut self, key: &str, path: &str) {
+        let path_key = preview_path_key(path);
+        let window = self.windows.entry(key.to_string()).or_default();
+        let failure = window.preview_failures.remove(&path_key);
+        let retry_design = failure.as_ref().is_some_and(|error| error["stage"] == "xaml");
+        if retry_design {
+            window.design_retries.insert(path_key.clone());
+        }
+        if failure.as_ref().is_some_and(|error| error["stage"] == "start") {
+            if let Some(csproj) = self.preview_projects.remove(&path_key) {
+                self.builds.remove(&csproj);
+                if let Some(target) = self.preview_targets.remove(&csproj) {
+                    self.builds.remove(&target.startup_project);
+                }
+            }
+        }
+        if self.sessions.get(key).is_some_and(|session| same_path(&session.xaml_path, path) || retry_design) {
+            self.stop_session(key);
+        }
+    }
+
+    fn prepare_preview(&mut self, key: &str, project: &Project, path: &str, page: &PreviewPage) -> Result<bool, Error> {
+        let csproj = self.preview_project(project, path)?;
+        let mut target = self.preview_target(project, &csproj)?;
+        if self.sessions.get(key).is_some_and(|session| !same_path(&session.csproj, &csproj)) {
+            self.stop_session(key);
+        }
+        if let Some(session) = self.sessions.get_mut(key) {
+            let output_check_ms = setting_integer(PREVIEW_OUTPUT_CHECK_INTERVAL_SETTING, 700, 100, 5000);
+            if session.output_check.elapsed() >= Duration::from_millis(output_check_ms) {
+                session.output_check = Instant::now();
+                let change = target.outputs(project).filter(|output| *output != session.outputs);
+                if change.is_some() && change == session.output_change {
+                    self.stop_session(key);
+                } else {
+                    session.output_change = change;
+                }
+            }
+        }
+        if self.sessions.contains_key(key) {
+            return Ok(true);
+        }
+        let Some(outputs) = target.outputs(project) else {
+            page.post(json!({ "op": "waiting-build", "project": base_name(&target.startup_project) }));
+            return Ok(false);
+        };
+        if target.startup.host_app.is_empty() {
+            self.preview_targets.remove(&csproj);
+            self.builds.remove(&target.startup_project);
+            target = self.preview_target(project, &csproj)?;
+            if target.startup.host_app.is_empty() {
+                return Err(Error::Failed(format!("{} does not provide the Avalonia designer host. Check the Avalonia package reference and restore the startup project.", base_name(&target.startup_project))));
+            }
+        }
+        page.post(json!({ "op": "status", "text": "Starting preview from compiled output…", "zh": "正在使用构建产物启动预览…" }));
+        self.start_session(project, key, path, &csproj, &target, outputs)?;
+        Ok(true)
+    }
+
+    fn poll_preview(&mut self, ctx: &Invocation, key: &str, project: &Project, path: &str, page: &PreviewPage) {
+        if self.preview_failure(key, path).is_some() { return; }
+        let (version, text) = match ctx.editor().filter(|editor| same_path(&editor.path(), path))
+            .map(|editor| editor.document().map(|doc| (doc.version, doc.text)))
+            .unwrap_or_else(|| Self::read_document(project, path)) {
             Ok(doc) => doc,
-            Err(e) => {
-                post_error(&format!("Cannot read the active document: {e}"));
+            Err(error) => {
+                self.fail_preview(key, path, json!({ "op": "failed", "stage": "start", "message": error.to_string() }));
                 return;
             }
         };
-
-        let mut page_switch = false;
-        let mut drop_session = false;
-        if let Some(session) = self.sessions.get(key) {
-            if !same_path(&session.xaml_path, path) {
-                match find_csproj(project, path) {
-                    Ok(csproj) if same_path(parent_dir(&csproj), &session.project_dir) => page_switch = true,
-                    _ => drop_session = true,
-                }
-            }
-        }
-        if drop_session {
-            self.sessions.remove(key);
-        }
-        if page_switch {
-            if let Some(session) = self.sessions.get_mut(key) {
-                session.xaml_path = path.to_string();
-                session.version = None;
-                session.last_frame = None;
-            }
-            post_file(path);
-            post_page(json!({ "op": "clear" }));
-            post_layout(self.preview_layout);
-            set_status("Switching page…");
-        }
-        if !self.sessions.contains_key(key) {
-            let csproj = match find_csproj(project, path) {
-                Ok(csproj) => csproj,
-                Err(e) => {
-                    post_error(&e.to_string());
-                    return;
-                }
-            };
-            if let Err(e) = self.start_session(ctx, key, path, &csproj, version, &text) {
-                self.sessions.remove(key);
-                post_error(&e.to_string());
+        match self.prepare_preview(key, project, path, page) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                self.fail_preview(key, path, json!({ "op": "failed", "stage": "start", "message": error.to_string() }));
                 return;
             }
         }
-
+        let rendered_path = self.sessions[key].xaml_path.clone();
+        let page_switch = !same_path(&rendered_path, path);
+        let path_key = preview_path_key(path);
+        let rendered_key = preview_path_key(&rendered_path);
         let stamp = {
             self.touch_counter += 1;
             self.touch_counter
         };
         let mut died: Option<String> = None;
+        let mut render_error = None;
         if let Some(session) = self.sessions.get_mut(key) {
             session.last_used = stamp;
 
@@ -1940,7 +2239,9 @@ impl Main {
                                 let line = session.buf[..idx].trim().to_string();
                                 session.buf.drain(..=idx);
                                 if !line.is_empty() {
-                                    events.push(serde_json::from_str(&line).unwrap_or_else(|_| json!({ "type": "log", "message": line })));
+                                    events.push(serde_json::from_str(&line).unwrap_or_else(
+                                        |_| json!({ "type": "log", "message": line }),
+                                    ));
                                 }
                             }
                             if session.buf.len() > 2_000_000 {
@@ -1948,7 +2249,10 @@ impl Main {
                             }
                         }
                         if let Some(code) = chunk.status {
-                            died = Some(previewer_exited_message(i64::from(code), &session.stderr_tail));
+                            died = Some(previewer_exited_message(
+                                i64::from(code),
+                                &session.stderr_tail,
+                            ));
                             break;
                         }
                         if chunk.stdout.is_empty() {
@@ -1962,20 +2266,10 @@ impl Main {
                 }
             }
 
-            // Push changed XAML (including unsaved text and page switches) before
-            // handling frame events, so frames always match the current document.
-            if session.version != Some(version) && died.is_none() {
-                let rel = rel_in_project(&session.project_dir, path);
-                match send_update(session, &text, &rel) {
-                    Ok(()) => session.version = Some(version),
-                    Err(e) => died = Some(format!("Cannot send XAML to the previewer: {e}")),
-                }
-            }
-
             let mut latest_frame: Option<(u32, u32, u32)> = None;
             for ev in events {
                 match ev.get("type").and_then(Value::as_str).unwrap_or("") {
-                    "frame" => {
+                    "frame" if !page_switch => {
                         let seq = ev.get("seq").and_then(Value::as_u64).unwrap_or(0) as u32;
                         let width = ev.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
                         let height = ev.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -1984,26 +2278,48 @@ impl Main {
                     "viewport" => {}
                     "error" => {
                         let exception = ev.get("exception");
-                        let line = exception.and_then(|e| e.get("line")).and_then(Value::as_u64);
-                        let position = exception.and_then(|e| e.get("position")).and_then(Value::as_u64);
-                        post_page(json!({
-                            "op": "error",
-                            "message": ev.get("message").and_then(Value::as_str).unwrap_or("XAML error"),
+                        let line = exception
+                            .and_then(|e| e.get("line"))
+                            .and_then(Value::as_u64);
+                        let position = exception
+                            .and_then(|e| e.get("position"))
+                            .and_then(Value::as_u64);
+                        session.waiting_since = None;
+                        let message = ev.get("message").and_then(Value::as_str).unwrap_or("XAML error");
+                        render_error = Some(json!({
+                            "op": "failed",
+                            "stage": "xaml",
+                            "message": message,
+                            "checkCompiledBinding": is_unresolved_compiled_binding(message),
                             "line": line,
                             "position": position,
                         }));
                     }
-                    "ok" => post_page(json!({ "op": "ok" })),
-                    "ready" => set_status("Previewer ready"),
+                    "ok" => {
+                        let design_context_type = ev["designContextType"].as_str();
+                        session.design_context_skipped = design_context_type.is_some();
+                        if let Some(type_name) = design_context_type {
+                            session.design_fallbacks.insert(rendered_key.clone(), type_name.to_string());
+                        } else {
+                            session.design_fallbacks.remove(&rendered_key);
+                        }
+                        session.waiting_since = None;
+                    }
+                    "ready" => page.post(json!({ "op": "status", "text": "Previewer ready", "zh": "预览已就绪" })),
                     "fatal" => {
-                        let message = ev.get("message").and_then(Value::as_str).unwrap_or("Previewer failed to start").to_string();
+                        let message = ev
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Previewer failed to start")
+                            .to_string();
                         died = Some(message);
                     }
                     "host-exited" => {
                         if died.is_none() {
                             let code = ev.get("code").and_then(Value::as_i64).unwrap_or(-1);
                             let detail = ev.get("detail").and_then(Value::as_str).unwrap_or("");
-                            let mut message = format!("The Avalonia previewer host exited (code {code}).");
+                            let mut message =
+                                format!("The Avalonia previewer host exited (code {code}).");
                             let detail = detail.trim();
                             if !detail.is_empty() {
                                 message.push('\n');
@@ -2021,200 +2337,150 @@ impl Main {
                 }
             }
 
-            if let Some((seq, width, height)) = latest_frame {
+            let render_timeout_seconds = setting_integer(PREVIEW_RENDER_TIMEOUT_SETTING, 30, 5, 180);
+            if died.is_none() && session.waiting_since.is_some_and(|started| started.elapsed() >= Duration::from_secs(render_timeout_seconds)) {
+                let detail = session.stderr_tail.trim();
+                let mut message = format!("The Avalonia previewer did not report a render result within {render_timeout_seconds} seconds.");
+                if !detail.is_empty() {
+                    message.push('\n');
+                    message.push_str(&tail(detail, 1200));
+                }
+                died = Some(message);
+            }
+            if let Some((seq, width, height)) = latest_frame.filter(|_| died.is_none() && render_error.is_none()) {
                 let frame_path = join(&session.session_dir, "frame.png");
                 if let Ok(bytes) = host::fs::read_bytes(&frame_path) {
+                    session.waiting_since = None;
                     let data = format!("data:image/png;base64,{}", STANDARD.encode(&bytes));
-                    let frame = Frame { seq, width, height, data };
-                    post_page(json!({
+                    let frame = Frame {
+                        seq,
+                        width,
+                        height,
+                        data,
+                    };
+                    page.post(json!({
                         "op": "frame",
+                        "designContextSkipped": session.design_context_skipped,
                         "seq": frame.seq,
                         "width": frame.width,
                         "height": frame.height,
                         "data": frame.data,
                     }));
-                    session.last_frame = Some(frame);
+                    self.windows.entry(key.to_string()).or_default().remember_frame(path, frame, session.design_context_skipped);
+                }
+            }
+
+            let should_update = if page_switch || session.version.is_none() {
+                true
+            } else if session.version == Some(version) {
+                false
+            } else if let Some((_, since)) = session.pending_edit.filter(|(pending, _)| *pending == version) {
+                since.elapsed() >= Duration::from_millis(setting_integer(PREVIEW_XAML_DEBOUNCE_SETTING, 180, 50, 1000))
+            } else {
+                session.pending_edit = Some((version, Instant::now()));
+                false
+            };
+            if should_update && session.waiting_since.is_none() && died.is_none() && (page_switch || render_error.is_none()) {
+                let rel = rel_in_project(&session.project_dir, path);
+                let window = self.windows.get(key);
+                let retry_design = window.is_some_and(|window| window.design_retries.contains(&path_key));
+                let skip_design_context = session.design_fallbacks.get(&path_key).cloned();
+                match send_update(session, &text, &rel, retry_design, skip_design_context.as_deref()) {
+                    Ok(()) => {
+                        if let Some(window) = self.windows.get_mut(key) {
+                            window.design_retries.remove(&path_key);
+                        }
+                        if page_switch {
+                            session.design_context_skipped = false;
+                        }
+                        session.xaml_path = path.to_string();
+                        session.version = Some(version);
+                        session.pending_edit = None;
+                    }
+                    Err(error) => died = Some(format!("Cannot send XAML to the previewer: {error}")),
                 }
             }
         }
 
         if let Some(message) = died {
             self.sessions.remove(key);
-            post_error(&message);
+            self.fail_preview(key, &rendered_path, json!({ "op": "failed", "stage": "host", "message": message }));
+        } else if let Some(error) = render_error {
+            self.fail_preview(key, &rendered_path, error);
         }
     }
 
-    fn send_cached_frame(&self, key: &str) {
-        if let Some(frame) = self.sessions.get(key).and_then(|session| session.last_frame.clone()) {
-            post_page(json!({
-                "op": "frame",
-                "seq": frame.seq,
-                "width": frame.width,
-                "height": frame.height,
-                "data": frame.data,
-            }));
+    fn send_preview_snapshot(&self, key: &str, path: &str, page: &PreviewPage, include_frame: bool) {
+        if let Some(error) = self.preview_failure(key, path) {
+            page.post(error.clone());
+            return;
+        }
+        if !include_frame { return; }
+        let path_key = preview_path_key(path);
+        if let Some((_, cached)) = self.windows.get(key).and_then(|window| window.frames.iter().find(|(path, _)| path == &path_key)) {
+            let frame = &cached.frame;
+            page.post(json!({ "op": "frame", "seq": frame.seq, "width": frame.width,
+                "height": frame.height, "data": frame.data, "cached": true, "designContextSkipped": cached.design_context_skipped }));
         }
     }
 
-    /// Handles a message from the preview web tab (`openidea.postMessage`).
     fn handle_preview_message(&mut self, text: &str, ctx: &Invocation) {
         let Ok(message) = serde_json::from_str::<Value>(text) else { return };
-        let op = message.get("op").and_then(Value::as_str).unwrap_or("");
-        let Some(project) = ctx.project() else { return };
-        let key = project_key(&project);
-        let enabled = preview_enabled();
-        if !enabled {
-            publish_preview_context(false);
+        let Some(client) = message["client"].as_str().filter(|id| !id.is_empty() && id.len() <= 64) else { return };
+        let (Some(project), Some(editor)) = (ctx.project(), ctx.editor()) else { return };
+        let path = editor.path();
+        if !is_axaml(&path) { return; }
+        let page = PreviewPage(client);
+        let op = message["op"].as_str().unwrap_or_default();
+        if op == "open-settings" {
+            let _ = host::open_settings(None);
+            return;
+        }
+        if op == "hello" || message["snapshot"].as_bool() == Some(true) {
+            page.post(json!({ "op": "locale", "chinese": chinese_ui() }));
+        }
+        if !preview_enabled() {
             self.enter_preview_disabled();
-            self.close_preview_tab(&key, false);
-            self.stop_all_sessions();
+            page.post(json!({ "op": "disabled" }));
+            page.post(json!({
+                "op": "pong",
+                "backgroundPollIntervalMs": setting_integer(PREVIEW_BACKGROUND_POLL_INTERVAL_SETTING, 750, 250, 5000),
+            }));
             return;
         }
-        publish_preview_context(true);
-        if self.preview_disabled {
-            self.preview_disabled = false;
-            self.builds.clear();
-        }
-        {
-            let state = self.touch_window(&key, &project);
-            if op == "hello" || state.active_xaml.is_none() {
-                if let Some(editor) = ctx.editor() {
-                    if is_axaml(&editor.path()) {
-                        state.active_xaml = Some(editor.path());
-                    }
-                }
+        self.preview_disabled = false;
+        let key = project_key(&project);
+        let snapshot = op == "hello" || message["snapshot"].as_bool() == Some(true);
+        if snapshot {
+            page.post(json!({ "op": "file", "name": base_name(&path), "path": path }));
+            if self.preview_failure(&key, &path).is_none() {
+                self.send_preview_snapshot(&key, &path, &page, true);
             }
-        }
-        // A live page means the preview tab is open (also after plugin reload).
-        if let Some(state) = self.windows.get_mut(&key) {
-            state.preview_open = true;
-            if state.active_xaml.is_none() {
-                if let Some(editor) = ctx.editor() {
-                    if is_axaml(&editor.path()) {
-                        state.active_xaml = Some(editor.path());
-                    }
-                }
-            }
-        }
-        if self.windows.get(&key).and_then(|state| state.active_xaml.clone()).is_none() {
-            if let Some(path) = active_axaml_from_editors() {
-                if let Some(state) = self.windows.get_mut(&key) {
-                    state.active_xaml = Some(path);
-                }
-            }
-        }
-        if self.preview_layout == PreviewLayout::EditorOnly {
-            self.close_preview_tab(&key, false);
-            self.stop_session(&key);
-            return;
         }
         match op {
-            "hello" => {
-                let path = self.windows.get(&key).and_then(|state| state.active_xaml.clone());
-                post_layout(self.preview_layout);
-                if let Some(path) = path {
-                    post_file(&path);
-                    self.poll_preview(ctx, &key, &project, &path);
-                    self.send_cached_frame(&key);
-                } else {
-                    set_status("Open an .axaml file to preview it.");
+            "hello" | "poll" | "restart" => {
+                if op == "restart" { self.reset_preview(&key, &path); }
+                self.poll_preview(ctx, &key, &project, &path, &page);
+                self.send_preview_snapshot(&key, &path, &page, false);
+                if let Some(session) = self.sessions.get_mut(&key) {
+                    session.last_poll = Instant::now();
                 }
-                if !self.pending_decompiles.is_empty() {
-                    self.process_pending_decompiles(ctx);
-                }
-                post_page(json!({ "op": "pong" }));
-            }
-            "poll" => {
-                let path = self.windows.get(&key).and_then(|state| state.active_xaml.clone());
-                if let Some(path) = path {
-                    self.poll_preview(ctx, &key, &project, &path);
-                } else {
-                    set_status("Open an .axaml file to preview it.");
-                }
-                if !self.pending_decompiles.is_empty() {
-                    self.process_pending_decompiles(ctx);
-                }
-                post_page(json!({ "op": "pong" }));
-            }
-            "restart" => {
-                self.stop_session(&key);
-                self.builds.clear();
-                if let Some(path) = self.windows.get(&key).and_then(|state| state.active_xaml.clone()) {
-                    self.poll_preview(ctx, &key, &project, &path);
-                }
-                post_page(json!({ "op": "pong" }));
+                self.arm_preview_idle_timer();
+                page.post(json!({
+                    "op": "pong",
+                    "pollIntervalMs": setting_integer(PREVIEW_POLL_INTERVAL_SETTING, 70, 50, 1000),
+                    "backgroundPollIntervalMs": setting_integer(PREVIEW_BACKGROUND_POLL_INTERVAL_SETTING, 750, 250, 5000),
+                }));
             }
             "input" => {
-                if !self.preview_disabled {
-                    if let Some(path) = self.windows.get(&key).and_then(|state| state.active_xaml.clone()) {
-                        if let Some(session) = self.sessions.get_mut(&key) {
-                            if same_path(&session.xaml_path, &path) {
-                                if let Ok(message) = forward_input_message(&message) {
-                                    let _ = session.child.write(&message);
-                                }
-                            }
-                        }
+                let failed = self.preview_failure(&key, &path).is_some();
+                if let Some(session) = self.sessions.get_mut(&key).filter(|session| !failed && same_path(&session.xaml_path, &path)) {
+                    if let Ok(input) = forward_input_message(&message) {
+                        let _ = session.child.write(&format!("{input}\n"));
                     }
-                }
-            }
-            "layout" => {
-                if let Some(mode) = message.get("mode").and_then(Value::as_str).and_then(PreviewLayout::parse) {
-                    self.apply_preview_layout(ctx, mode);
-                }
-            }
-            "open-file" => {
-                if let Some(path) = self.windows.get(&key).and_then(|state| state.active_xaml.clone()) {
-                    let _ = host::open_location(&path, 0, 0);
-                }
-            }
-            "open-settings" => {
-                if let Err(e) = host::open_settings(None) {
-                    set_status(&format!("Cannot open settings: {e}"));
                 }
             }
             _ => {}
-        }
-    }
-
-    fn handle_tab_closed(&mut self, ctx: &Invocation) {
-        let Some(project) = ctx.project() else { return };
-        let root_key = project_key(&project);
-        let Some(state) = self.windows.get_mut(&root_key) else { return };
-        if state.ignore_next_close {
-            state.ignore_next_close = false;
-            return;
-        }
-        state.preview_open = false;
-        self.stop_session(&root_key);
-    }
-
-    fn handle_preview_settings_changed(&mut self, ctx: &Invocation) {
-        let enabled = preview_enabled();
-        publish_preview_context(enabled);
-        if !enabled {
-            self.enter_preview_disabled();
-            self.stop_all_sessions();
-            if let Some(project) = ctx.project() {
-                let key = project_key(&project);
-                self.close_preview_tab(&key, false);
-            }
-            return;
-        }
-        if self.preview_disabled {
-            self.preview_disabled = false;
-            self.builds.clear();
-        }
-        if let Some(project) = ctx.project() {
-            let key = project_key(&project);
-            let active = self
-                .windows
-                .get(&key)
-                .and_then(|state| state.active_xaml.clone())
-                .or_else(|| ctx.editor().filter(|editor| is_axaml(&editor.path())).map(|editor| editor.path()))
-                .or_else(active_axaml_from_editors);
-            if let Some(path) = active {
-                self.on_active_editor(&project, &path);
-            }
         }
     }
 
@@ -2229,8 +2495,11 @@ impl Main {
     /// Indexes the C# files likely to hold a ViewModel for `doc` (once per
     /// project generation). Returns the owning project for later file reads.
     fn ensure_mvvm_cache(&mut self, doc: &EditorDocument) -> Option<Project> {
-        let project = host::project_of(&doc.path)
-            .or_else(|| host::projects().ok().and_then(|mut projects| projects.pop()))?;
+        let project = host::project_of(&doc.path).or_else(|| {
+            host::projects()
+                .ok()
+                .and_then(|mut projects| projects.pop())
+        })?;
         if let Some(generation) = project.generation().ok() {
             if self.mvvm.generation != Some(generation) {
                 self.mvvm.generation = Some(generation);
@@ -2248,7 +2517,8 @@ impl Main {
                 wanted.push(format!("{}viewmodel", stem.to_ascii_lowercase()));
                 wanted.push(stem.to_ascii_lowercase());
             }
-            let files = project.find_files("**/*.cs", 300).unwrap_or_default();
+            let file_limit = setting_integer(EDITOR_SCAN_FILE_LIMIT_SETTING, 300, 50, 2000) as u32;
+            let files = project.find_files("**/*.cs", file_limit).unwrap_or_default();
             let mut selected: Vec<String> = files
                 .iter()
                 .filter(|path| {
@@ -2258,7 +2528,7 @@ impl Main {
                 .cloned()
                 .collect();
             if selected.is_empty() {
-                selected = files.into_iter().take(120).collect();
+                selected = files.into_iter().take(file_limit.min(120) as usize).collect();
             }
             for path in selected {
                 if self.mvvm.files.contains_key(&path) {
@@ -2292,7 +2562,9 @@ impl Main {
     }
 
     fn csharp_completion(&mut self, doc: &EditorDocument, at: Position) -> Vec<CompletionItem> {
-        let Some(offset) = text::offset(&doc.text, at) else { return Vec::new() };
+        let Some(offset) = text::offset(&doc.text, at) else {
+            return Vec::new();
+        };
         let (start, prefix) = word_prefix(&doc.text, offset);
         let replace = range_for(&doc.text, start, offset);
         let line_start = doc.text[..offset].rfind('\n').map_or(0, |i| i + 1);
@@ -2301,8 +2573,12 @@ impl Main {
         let mut items = Vec::new();
         let mut seen = HashSet::new();
 
-        let inside_attribute = line_prefix.rfind('[').is_some_and(|i| !line_prefix[i + 1..].contains(']'));
-        let after_nameof = line_prefix.rfind("nameof(").is_some_and(|i| !line_prefix[i..].contains(')'));
+        let inside_attribute = line_prefix
+            .rfind('[')
+            .is_some_and(|i| !line_prefix[i + 1..].contains(']'));
+        let after_nameof = line_prefix
+            .rfind("nameof(")
+            .is_some_and(|i| !line_prefix[i..].contains(')'));
         let after_hook = line_prefix.to_ascii_lowercase().contains("partial void on");
 
         if inside_attribute
@@ -2344,7 +2620,11 @@ impl Main {
                 ),
             ];
             for (label, insert, detail, documentation) in attributes {
-                let insert_text = if wrap { format!("[{insert}]") } else { insert.to_string() };
+                let insert_text = if wrap {
+                    format!("[{insert}]")
+                } else {
+                    insert.to_string()
+                };
                 push_completion(
                     &mut items,
                     &mut seen,
@@ -2457,17 +2737,27 @@ impl Main {
     }
 
     fn axaml_completion(&mut self, doc: &EditorDocument, at: Position) -> Vec<CompletionItem> {
-        let Some(offset) = text::offset(&doc.text, at) else { return Vec::new() };
+        let Some(offset) = text::offset(&doc.text, at) else {
+            return Vec::new();
+        };
+        if let Some(items) = xaml_values::complete(&doc.text, offset) {
+            return items;
+        }
         let (start, prefix) = word_prefix(&doc.text, offset);
         let replace = range_for(&doc.text, start, offset);
         let line_start = doc.text[..offset].rfind('\n').map_or(0, |i| i + 1);
         let line_prefix = &doc.text[line_start..offset];
         let lower_prefix = prefix.to_ascii_lowercase();
         let line_lower = line_prefix.to_ascii_lowercase();
-        let binding_start = ["{binding", "{compiledbinding", "{reflectionbinding", "{x:bind"]
-            .iter()
-            .filter_map(|marker| line_lower.rfind(marker))
-            .max();
+        let binding_start = [
+            "{binding",
+            "{compiledbinding",
+            "{reflectionbinding",
+            "{x:bind",
+        ]
+        .iter()
+        .filter_map(|marker| line_lower.rfind(marker))
+        .max();
         let in_binding = binding_start.is_some_and(|i| !line_prefix[i..].contains('}'));
         let members = self.mvvm_symbols_for_document(doc);
         let mut items = Vec::new();
@@ -2510,7 +2800,8 @@ impl Main {
                     .find(|m| m.is_command)
                     .map(|m| m.name.clone())
                     .unwrap_or_else(|| "SaveCommand".to_string());
-                let insert = format!("<Button Content=\"$2\" Command=\"{{Binding {default_command}}}\" />");
+                let insert =
+                    format!("<Button Content=\"$2\" Command=\"{{Binding {default_command}}}\" />");
                 push_completion(
                     &mut items,
                     &mut seen,
@@ -2536,20 +2827,28 @@ impl Main {
     }
 
     fn axaml_diagnostics(&mut self, doc: &EditorDocument) -> Vec<Diagnostic> {
+        let chinese = chinese_ui();
+        let mut out = axaml_diagnostics::check(&doc.text, chinese);
+        if !out.is_empty() || !doc.text.contains("Command=") {
+            return out;
+        }
         let members = self.mvvm_symbols_for_document(doc);
         let known: HashSet<String> = members.iter().map(|m| m.name.clone()).collect();
         if known.is_empty() {
             return Vec::new();
         }
-        let mut out = Vec::new();
         let mut running = 0usize;
         for line_with_end in doc.text.split_inclusive('\n') {
             let line = line_with_end.trim_end_matches(['\n', '\r']);
             let line_start = running;
             running += line_with_end.len();
-            let Some(cmd) = line.find("Command=") else { continue };
+            let Some(cmd) = line.find("Command=") else {
+                continue;
+            };
             let rest = &line[cmd + "Command=".len()..];
-            let Some(bind) = rest.find("{Binding") else { continue };
+            let Some(bind) = rest.find("{Binding") else {
+                continue;
+            };
             let after = &rest[bind + "{Binding".len()..];
             let expr = after.split(['}', ',']).next().unwrap_or("").trim();
             if expr.is_empty()
@@ -2562,7 +2861,8 @@ impl Main {
                 continue;
             }
             let leading = after.len() - after.trim_start().len();
-            let expr_start = line_start + cmd + "Command=".len() + bind + "{Binding".len() + leading;
+            let expr_start =
+                line_start + cmd + "Command=".len() + bind + "{Binding".len() + leading;
             let range = range_for(&doc.text, expr_start, expr_start + expr.len());
             if let Some(base) = expr.strip_suffix("Command") {
                 if base.is_empty() || known.contains(expr) {
@@ -2573,7 +2873,7 @@ impl Main {
                         Diagnostic::new(
                             range,
                             Severity::Warning,
-                            format!("No command named `{expr}` was found; bind to `{base}Command` instead."),
+                            if chinese { format!("未找到命令 `{expr}`，请绑定到 `{base}Command`。") } else { format!("No command named `{expr}` was found; bind to `{base}Command` instead.") },
                         )
                         .code("AVXAML001"),
                     );
@@ -2583,7 +2883,7 @@ impl Main {
                     Diagnostic::new(
                         range,
                         Severity::Warning,
-                        format!("No command named `{expr}` was found; the Toolkit generates `{expr}Command`."),
+                        if chinese { format!("未找到命令 `{expr}`，Toolkit 生成的名称是 `{expr}Command`。") } else { format!("No command named `{expr}` was found; the Toolkit generates `{expr}Command`.") },
                     )
                     .code("AVXAML001"),
                 );
@@ -2592,7 +2892,7 @@ impl Main {
                     Diagnostic::new(
                         range,
                         Severity::Warning,
-                        format!("No generated or declared command named `{expr}` was found in the project's ViewModels."),
+                        if chinese { format!("项目的 ViewModel 中未找到声明或生成的命令 `{expr}`。") } else { format!("No generated or declared command named `{expr}` was found in the project's ViewModels.") },
                     )
                     .code("AVXAML002"),
                 );
@@ -2617,12 +2917,20 @@ impl Main {
         };
         let dir = target_dir_from(ctx, arg, &project)?;
         let namespace = namespace_for_dir(&project, &dir)?;
-        let default_name = if kind == "Window" { "Window1" } else { "UserControl1" };
-        let Some(input) = host::input(&format!("Avalonia: new {kind} name"), Some(default_name))? else {
+        let default_name = if kind == "Window" {
+            "Window1"
+        } else {
+            "UserControl1"
+        };
+        let Some(input) = host::input(&format!("Avalonia: new {kind} name"), Some(default_name))?
+        else {
             return Ok(None);
         };
         let mut name = input.trim();
-        if let Some(stem) = name.strip_suffix(".axaml.cs").or_else(|| name.strip_suffix(".axaml")) {
+        if let Some(stem) = name
+            .strip_suffix(".axaml.cs")
+            .or_else(|| name.strip_suffix(".axaml"))
+        {
             name = stem;
         }
         validate_class_name(name)?;
@@ -2661,7 +2969,8 @@ impl Main {
             &[
                 PickItem::new("avalonia.mvvm", "Avalonia MVVM App")
                     .description("Recommended: views, view models and CommunityToolkit.Mvvm"),
-                PickItem::new("avalonia.app", "Avalonia App").description("Minimal code-behind application"),
+                PickItem::new("avalonia.app", "Avalonia App")
+                    .description("Minimal code-behind application"),
                 PickItem::new("avalonia.xplat", "Avalonia Cross-Platform Solution")
                     .description("Desktop plus Android, iOS and browser heads"),
             ],
@@ -2675,7 +2984,9 @@ impl Main {
         let name = name.trim().to_string();
         if name.is_empty()
             || name.starts_with('.')
-            || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         {
             host::notify(
                 NotificationLevel::Error,
@@ -2687,8 +2998,14 @@ impl Main {
         let root = project.root()?;
         let task = host::begin_task("Creating Avalonia project", false);
 
-        let list = host::run_command(&Command::new("dotnet").args(["new", "list", "avalonia"]), Some(&project), None);
-        let installed = list.map(|o| o.stdout.to_ascii_lowercase().contains("avalonia.app")).unwrap_or(false);
+        let list = host::run_command(
+            &Command::new("dotnet").args(["new", "list", "avalonia"]),
+            Some(&project),
+            None,
+        );
+        let installed = list
+            .map(|o| o.stdout.to_ascii_lowercase().contains("avalonia.app"))
+            .unwrap_or(false);
         if !installed {
             task.report(0, Some(2), Some("Installing Avalonia.Templates"));
             let out = host::run_command(
@@ -2704,7 +3021,15 @@ impl Main {
             }
         }
         task.report(1, Some(2), Some("Running dotnet new"));
-        let mut command = Command::new("dotnet").args(["new", &template, "-o", &name, "-n", &name, "--no-restore"]);
+        let mut command = Command::new("dotnet").args([
+            "new",
+            &template,
+            "-o",
+            &name,
+            "-n",
+            &name,
+            "--no-restore",
+        ]);
         // Avalonia 12 templates default to net11.0 even when the selected SDK is
         // .NET 10; ask for net10.0 explicitly so new projects build on the
         // minimum supported SDK (and on Windows 10 machines with .NET 10 only).
@@ -2722,39 +3047,73 @@ impl Main {
         host::notify(
             NotificationLevel::Info,
             "Avalonia project created",
-            &format!("{new_dir}\nOpen the new window and edit any .axaml file: the Avalonia Preview opens beside it."),
+            &format!(
+                "{new_dir}\nOpen the new window and edit any .axaml file: the Avalonia Preview opens beside it."
+            ),
         );
         let _ = host::open_project(&new_dir, true);
         Ok(None)
     }
 
     /// Go to Definition for `.axaml`: bindings to ViewModel members (including
-    /// generator-produced ones), event handlers and types in code-behind, and
-    /// `StaticResource`/element-name references in the same document.
+    /// generator-produced ones), event handlers and types in code-behind,
+    /// `StaticResource`/element-name references in the same document, and
+    /// documented Avalonia types/members decompiled from the project's built
+    /// assemblies (queued before the slower local lookups, see
+    /// `decompiled_xaml_target`).
     fn axaml_definition(&mut self, doc: &EditorDocument, at: Position) -> Vec<Location> {
-        let Some(offset) = text::offset(&doc.text, at) else { return Vec::new() };
+        let Some(offset) = text::offset(&doc.text, at) else {
+            return Vec::new();
+        };
         let Some((word_start, _word_end, word)) = xaml_word_at(&doc.text, offset) else {
             return Vec::new();
         };
         let word_lower = word.to_ascii_lowercase();
         if matches!(
             word_lower.as_str(),
-            "binding" | "compiledbinding" | "reflectionbinding" | "x:bind" | "staticresource" | "dynamicresource"
+            "binding"
+                | "compiledbinding"
+                | "reflectionbinding"
+                | "x:bind"
+                | "staticresource"
+                | "dynamicresource"
         ) {
             return Vec::new();
         }
 
-        let project = self.ensure_mvvm_cache(doc);
         let line_start = doc.text[..word_start].rfind('\n').map_or(0, |i| i + 1);
-        let line_end = doc.text[offset..].find('\n').map_or(doc.text.len(), |i| offset + i);
+        let line_end = doc.text[offset..]
+            .find('\n')
+            .map_or(doc.text.len(), |i| offset + i);
         let line = &doc.text[line_start..line_end];
         let before_offset = &doc.text[line_start..offset];
         let lower_before = before_offset.to_ascii_lowercase();
-        let binding_open = ["{binding", "{compiledbinding", "{reflectionbinding", "{x:bind"]
-            .iter()
-            .filter_map(|marker| lower_before.rfind(marker))
-            .max();
+        let binding_open = [
+            "{binding",
+            "{compiledbinding",
+            "{reflectionbinding",
+            "{x:bind",
+        ]
+        .iter()
+        .filter_map(|marker| lower_before.rfind(marker))
+        .max();
         let in_binding = binding_open.is_some_and(|i| !lower_before[i..].contains('}'));
+
+        // Queue the background decompilation before any slow project lookup:
+        // the queue key is parsed from text alone, so the timer is armed even
+        // when the host cuts this provider call at its 50 ms / 500 ms budget.
+        let mut pending_key: Option<String> = None;
+        if !in_binding {
+            if let Some((key, kind)) = decompiled_xaml_target(&doc.text, word_start, &word) {
+                if let Some(cached) = self.decompile_index.get(&key) {
+                    return vec![cached.clone().into_location()];
+                }
+                pending_key = Some(key.clone());
+                let _ = self.request_decompile_location(key, kind, &doc.path);
+            }
+        }
+
+        let project = self.ensure_mvvm_cache(doc);
 
         if in_binding {
             if let Some(location) = self.resolve_member_definition(doc, &word, project.as_ref()) {
@@ -2785,7 +3144,8 @@ impl Main {
                         }
                     }
                 }
-                if let Some(location) = self.resolve_member_definition(doc, &word, project.as_ref()) {
+                if let Some(location) = self.resolve_member_definition(doc, &word, project.as_ref())
+                {
                     return vec![location];
                 }
                 if let Some(location) = self.resolve_type_definition(doc, &word, project.as_ref()) {
@@ -2796,27 +3156,36 @@ impl Main {
 
         let is_resource_ref = ["{staticresource", "{dynamicresource"]
             .iter()
-            .any(|marker| lower_before.rfind(marker).is_some_and(|i| !lower_before[i..].contains('}')));
+            .any(|marker| {
+                lower_before
+                    .rfind(marker)
+                    .is_some_and(|i| !lower_before[i..].contains('}'))
+            });
         let is_element_ref = lower_before.ends_with('#')
-            || ["elementname=", "#"]
-                .iter()
-                .any(|marker| lower_before.rfind(marker).is_some_and(|i| !lower_before[i..].contains('}')));
+            || ["elementname=", "#"].iter().any(|marker| {
+                lower_before
+                    .rfind(marker)
+                    .is_some_and(|i| !lower_before[i..].contains('}'))
+            });
         if is_resource_ref || is_element_ref {
-            if let Some(location) = find_element_or_key(&doc.text, &doc.path, &word, is_resource_ref) {
+            if let Some(location) =
+                find_element_or_key(&doc.text, &doc.path, &word, is_resource_ref)
+            {
+                self.cancel_pending_decompile(pending_key.take());
                 return vec![location];
             }
         }
 
         if let Some(location) = self.resolve_type_definition(doc, &word, project.as_ref()) {
-            return vec![location];
-        }
-        if let Some(location) = self.decompiled_xaml_definition(doc, word_start, &word) {
+            self.cancel_pending_decompile(pending_key.take());
             return vec![location];
         }
         if let Some(location) = self.resolve_member_definition(doc, &word, project.as_ref()) {
+            self.cancel_pending_decompile(pending_key.take());
             return vec![location];
         }
         if let Some(location) = find_element_or_key(&doc.text, &doc.path, &word, true) {
+            self.cancel_pending_decompile(pending_key.take());
             return vec![location];
         }
         Vec::new()
@@ -2828,7 +3197,8 @@ impl Main {
         name: &str,
         project: Option<&Project>,
     ) -> Option<Location> {
-        let data_type = xaml_data_type(&doc.text).map(|value| simple_type_name(&value).to_ascii_lowercase());
+        let data_type =
+            xaml_data_type(&doc.text).map(|value| simple_type_name(&value).to_ascii_lowercase());
         let stem_lower = axaml_stem(&doc.path).to_ascii_lowercase();
         let code_path = format!("{}.cs", doc.path);
         let prefer_code_behind = data_type.as_deref() == Some(stem_lower.as_str());
@@ -2863,7 +3233,9 @@ impl Main {
             }
         });
         for path in paths {
-            let Some(symbols) = self.mvvm.files.get(&path) else { continue };
+            let Some(symbols) = self.mvvm.files.get(&path) else {
+                continue;
+            };
             let member = symbols
                 .commands
                 .iter()
@@ -2935,27 +3307,37 @@ impl Main {
 
     /// Directory holding the project's built assemblies (where Avalonia and
     /// third-party reference DLLs live), used by the background decompiler.
-    fn resolve_assemblies_dir(&mut self, project: &Project, doc_path: &str) -> Option<String> {
-        let csproj = find_csproj(project, doc_path).ok()?;
-        if let Some(dir) = self.decompile_dirs.get(&csproj) {
+    fn resolve_assemblies_dir(&mut self, project: &Project, csproj: &str) -> Option<String> {
+        if let Some(dir) = self.decompile_dirs.get(csproj) {
             return Some(dir.clone());
         }
         let mut candidate = self
             .builds
-            .get(&csproj)
+            .get(csproj)
             .map(|info| parent_dir(&info.target_path).to_string())
             .filter(|dir| !dir.is_empty());
         if candidate.is_none() {
-            let text = project.read_file(&csproj).ok().unwrap_or_default();
-            let project_dir = parent_dir(&csproj);
+            let text = project.read_file(csproj).ok().unwrap_or_default();
+            let project_dir = parent_dir(csproj);
             let mut tfms: Vec<String> = Vec::new();
-            if let Some(value) = xml_tag_text(&text, "TargetFrameworks").or_else(|| xml_tag_text(&text, "TargetFramework")) {
-                tfms.extend(value.split(';').map(str::trim).filter(|v| !v.is_empty()).map(str::to_string));
+            if let Some(value) = xml_tag_text(&text, "TargetFrameworks")
+                .or_else(|| xml_tag_text(&text, "TargetFramework"))
+            {
+                tfms.extend(
+                    value
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string),
+                );
             }
             for tfm in &tfms {
                 for config in ["Debug", "Release"] {
                     let dir = join(project_dir, &format!("bin/{config}/{tfm}"));
-                    if project.exists(&join(&dir, "Avalonia.Controls.dll")).unwrap_or(false) {
+                    if project
+                        .exists(&dir)
+                        .unwrap_or(false)
+                    {
                         candidate = Some(dir);
                         break;
                     }
@@ -2967,7 +3349,10 @@ impl Main {
             if candidate.is_none() {
                 for config in ["Debug", "Release"] {
                     let dir = join(project_dir, &format!("bin/{config}"));
-                    if project.exists(&join(&dir, "Avalonia.Controls.dll")).unwrap_or(false) {
+                    if project
+                        .exists(&dir)
+                        .unwrap_or(false)
+                    {
                         candidate = Some(dir);
                         break;
                     }
@@ -2975,59 +3360,107 @@ impl Main {
             }
         }
         let dir = candidate?;
-        self.decompile_dirs.insert(csproj, dir.clone());
+        self.decompile_dirs.insert(csproj.to_string(), dir.clone());
         Some(dir)
     }
 
     /// Returns the cached decompiled symbol immediately or queues a background
     /// decompilation for `key` and returns `None` (no plugin-generated stub).
-    fn request_decompile_location(&mut self, key: String, kind: DecompileKind, doc_path: &str) -> Option<Location> {
+    fn request_decompile_location(
+        &mut self,
+        key: String,
+        kind: DecompileKind,
+        doc_path: &str,
+    ) -> Option<Location> {
         if let Some(cached) = self.decompile_index.get(&key) {
             return Some(cached.clone().into_location());
         }
-        if self.pending_decompiles.iter().any(|request| request.key == key) {
+        if self
+            .pending_decompiles
+            .iter()
+            .any(|request| request.key == key)
+        {
             return None;
         }
         if self.pending_decompiles.len() >= 32 {
+            decompile_trace(&format!("queue full, dropping {key}"));
             return None;
         }
         self.pending_decompiles.push(DecompileRequest {
-            key,
+            key: key.clone(),
             kind,
             doc_path: doc_path.to_string(),
         });
-        self.arm_decompile_timer();
+        let timer = self.arm_decompile_timer();
+        decompile_trace(&format!("queued {key} for {doc_path} (timer: {timer})"));
         None
     }
 
-    fn arm_decompile_timer(&mut self) {
-        if !self.decompile_timer_active && host::schedule(DECOMPILE_TIMER, 250).is_ok() {
-            self.decompile_timer_active = true;
+    /// Arms the background decompile timer; returns a status for the trace log.
+    fn arm_decompile_timer(&mut self) -> String {
+        if self.decompile_timer_active {
+            return "already armed".into();
+        }
+        match host::schedule(DECOMPILE_TIMER, 250) {
+            Ok(()) => {
+                self.decompile_timer_active = true;
+                "armed".into()
+            }
+            Err(e) => format!("schedule failed: {e}"),
+        }
+    }
+
+    /// Drops a queue entry whose symbol was resolved locally after all.
+    fn cancel_pending_decompile(&mut self, key: Option<String>) {
+        let Some(key) = key else { return };
+        let before = self.pending_decompiles.len();
+        self.pending_decompiles.retain(|request| request.key != key);
+        if self.pending_decompiles.len() != before {
+            decompile_trace(&format!("cancelled {key} (resolved locally)"));
+        }
+    }
+
+    /// Re-arms the decompile timer from a windowed event or poll when requests
+    /// are waiting and the provider call could not schedule the timer itself.
+    fn kick_decompile_queue(&mut self) {
+        if !self.pending_decompiles.is_empty() && !self.decompile_timer_active {
+            let timer = self.arm_decompile_timer();
+            decompile_trace(&format!("kick: {timer}"));
         }
     }
 
     /// Runs one queued decompilation and opens the decompiled file at the
     /// requested type/member. Called from a Timer event or a windowed poll.
     fn process_pending_decompiles(&mut self, ctx: &Invocation) {
-        let Some(request) = self.pending_decompiles.first().cloned() else { return };
-        let Some(project) = ctx.project().or_else(|| host::project_of(&request.doc_path)) else {
+        let Some(request) = self.pending_decompiles.first().cloned() else {
+            return;
+        };
+        let windowed_project = ctx.project();
+        let has_window = windowed_project.is_some();
+        let project = host::project_of(&request.doc_path).or(windowed_project);
+        let Some(project) = project else {
+            decompile_trace(&format!(
+                "{}: no project for {}",
+                request.key, request.doc_path
+            ));
             self.pending_decompiles.remove(0);
             return;
         };
-        let Some(assemblies_dir) = self.resolve_assemblies_dir(&project, &request.doc_path) else {
-            host::log(
-                LogLevel::Debug,
-                &format!("decompile {}: no built assemblies found for {}", request.key, request.doc_path),
-            );
+        let Ok(csproj) = find_csproj(&project, &request.doc_path) else {
             self.pending_decompiles.remove(0);
             return;
         };
+        let project_dir = parent_dir(&csproj);
+        let assets = join(project_dir, "obj/project.assets.json");
+        let assemblies_dir = self.resolve_assemblies_dir(&project, &csproj)
+            .unwrap_or_else(|| join(project_dir, "bin/Debug"));
+        let target_framework = base_name(&assemblies_dir).to_string();
         let Ok(plugin_dir) = host::fs::plugin_dir() else {
             self.pending_decompiles.remove(0);
             return;
         };
         if let Err(e) = ensure_decompiler(&plugin_dir) {
-            host::log(LogLevel::Debug, &format!("decompile cannot extract helper: {e}"));
+            decompile_trace(&format!("{}: cannot extract helper: {e}", request.key));
             self.pending_decompiles.remove(0);
             return;
         }
@@ -3040,6 +3473,10 @@ impl Main {
             helper.as_str(),
             "--assemblies",
             assemblies_dir.as_str(),
+            "--assets",
+            assets.as_str(),
+            "--framework",
+            target_framework.as_str(),
             "--out-dir",
             plugin_dir.as_str(),
             "--type",
@@ -3048,11 +3485,20 @@ impl Main {
         if let Some(member) = &member {
             command = command.arg("--member").arg(member.as_str());
         }
-        host::log(
-            LogLevel::Debug,
-            &format!("decompiling {} (member {:?}) from {}", request.key, member, assemblies_dir),
-        );
-        let result = host::run_command(&command, Some(&project), None);
+        decompile_trace(&format!(
+            "running {} (member {:?}) from {} (window={})",
+            request.key, member, assemblies_dir, has_window
+        ));
+        // The helper starts a separate .NET process and scans the built DLLs;
+        // a task gives it the background budget (60 s, renewed on report)
+        // instead of the few seconds a plain event call allows.
+        let result = {
+            let task = host::begin_task("Decompiling Avalonia source", false);
+            task.report(0, None, Some(&format!("Decompiling {type_name}")));
+            let result = host::run_command(&command, Some(&project), None);
+            task.report(1, None, Some("Decompiled"));
+            result
+        };
         self.pending_decompiles.remove(0);
         match result {
             Ok(output) if output.status == Some(0) => {
@@ -3062,24 +3508,37 @@ impl Main {
                     .rev()
                     .find_map(|line| serde_json::from_str::<Value>(line).ok());
                 let Some(response) = response else {
-                    host::log(LogLevel::Debug, &format!("decompile {}: invalid helper output", request.key));
+                    decompile_trace(&format!(
+                        "{}: invalid helper output: {}",
+                        request.key,
+                        tail(&output.stdout, 400)
+                    ));
                     return;
                 };
                 if response.get("ok").and_then(Value::as_bool) != Some(true) {
-                    host::log(
-                        LogLevel::Debug,
-                        &format!(
-                            "decompile {} failed: {}",
-                            request.key,
-                            response.get("error").and_then(Value::as_str).unwrap_or("unknown error")
-                        ),
+                    let error = response
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error");
+                    decompile_trace(&format!("{} failed: {error}", request.key));
+                    host::notify(
+                        NotificationLevel::Warning,
+                        "Avalonia Go to Definition",
+                        &format!("Cannot decompile {}: {error}", request.key),
                     );
                     return;
                 }
-                let Some(full_type) = response.get("fullType").and_then(Value::as_str) else { return };
+                let Some(full_type) = response.get("fullType").and_then(Value::as_str) else {
+                    return;
+                };
                 let type_short = full_type.rsplit('.').next().unwrap_or(full_type);
-                let Some(mut location) = decompiled_location(full_type, type_short, member.as_deref()) else {
-                    host::log(LogLevel::Debug, &format!("decompile {}: symbols not found in source", request.key));
+                let Some(mut location) =
+                    decompiled_location(full_type, type_short, member.as_deref())
+                else {
+                    decompile_trace(&format!(
+                        "{}: symbols not found in {type_short} decompiled source",
+                        request.key
+                    ));
                     return;
                 };
                 if let Some(file) = response.get("file").and_then(Value::as_str) {
@@ -3089,156 +3548,104 @@ impl Main {
                     path: location.path.clone(),
                     line: location.range.start.line,
                     col: location.range.start.character,
-                    width: location.range.end.character.saturating_sub(location.range.start.character),
+                    width: location
+                        .range
+                        .end
+                        .character
+                        .saturating_sub(location.range.start.character),
                 };
                 self.decompile_index.insert(request.key.clone(), cached);
                 self.save_decompile_index();
-                let _ = host::open_location(&location.path, location.range.start.line, location.range.start.character);
-                host::log(
-                    LogLevel::Debug,
-                    &format!(
+                match host::open_location(
+                    &location.path,
+                    location.range.start.line,
+                    location.range.start.character,
+                ) {
+                    Ok(()) => decompile_trace(&format!(
                         "decompiled {} -> {}:{}",
                         request.key,
                         location.path,
                         location.range.start.line + 1
-                    ),
+                    )),
+                    Err(e) => {
+                        decompile_trace(&format!(
+                            "decompiled {} -> {}:{} but open_location failed: {e}",
+                            request.key,
+                            location.path,
+                            location.range.start.line + 1
+                        ));
+                        host::notify(
+                            NotificationLevel::Warning,
+                            "Avalonia Go to Definition",
+                            &format!(
+                                "Decompiled {} to {} but could not open it: {e}",
+                                request.key, location.path
+                            ),
+                        );
+                    }
+                }
+            }
+            Ok(output) => {
+                let detail = output
+                    .stdout
+                    .lines()
+                    .rev()
+                    .find_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .and_then(|response| {
+                        response
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| tail(&format!("{}{}", output.stdout, output.stderr), 600));
+                decompile_trace(&format!(
+                    "{} failed (exit {:?}): {detail}",
+                    request.key, output.status
+                ));
+                host::notify(
+                    NotificationLevel::Warning,
+                    "Avalonia Go to Definition",
+                    &detail,
                 );
             }
-            Ok(output) => host::log(
-                LogLevel::Debug,
-                &format!(
-                    "decompile {} failed (exit {:?}): {}",
-                    request.key,
-                    output.status,
-                    tail(&format!("{}{}", output.stdout, output.stderr), 600)
-                ),
-            ),
-            Err(e) => host::log(LogLevel::Debug, &format!("decompile {} failed: {e}", request.key)),
+            Err(e) => {
+                decompile_trace(&format!("{} failed: {e}", request.key));
+                host::notify(
+                    NotificationLevel::Warning,
+                    "Avalonia Go to Definition",
+                    &format!("Decompilation could not run: {e}"),
+                );
+            }
         }
     }
 
     fn on_decompile_timer(&mut self, ctx: &Invocation) {
+        decompile_trace(&format!(
+            "timer fired (window project: {}, pending: {})",
+            ctx.project().is_some(),
+            self.pending_decompiles.len()
+        ));
         self.process_pending_decompiles(ctx);
-        let pending = !self.pending_decompiles.is_empty();
-        let active = active_axaml_from_editors().is_some();
-        if pending || active {
-            let delay = if pending { 250 } else { 750 };
-            if host::schedule(DECOMPILE_TIMER, delay).is_ok() {
-                self.decompile_timer_active = true;
-            } else {
-                self.decompile_timer_active = false;
-            }
-        } else {
+        if self.pending_decompiles.is_empty() {
             self.decompile_timer_active = false;
+        } else {
+            match host::schedule(DECOMPILE_TIMER, 250) {
+                Ok(()) => self.decompile_timer_active = true,
+                Err(e) => {
+                    self.decompile_timer_active = false;
+                    decompile_trace(&format!("reschedule failed: {e}"));
+                }
+            }
         }
     }
 
     fn save_decompile_index(&self) {
-        let Some(path) = decompile_index_path() else { return };
+        let Some(path) = decompile_index_path() else {
+            return;
+        };
         if let Ok(text) = serde_json::to_string(&self.decompile_index) {
             let _ = host::fs::write_file(&path, &text);
         }
-    }
-
-    /// Resolves a XAML control tag or attribute to decompiled C# source:
-    /// a cached symbol is returned at once (fast path); otherwise the helper
-    /// resolves, decompiles and opens it in the background.
-    fn decompiled_xaml_definition(&mut self, doc: &EditorDocument, word_start: usize, word: &str) -> Option<Location> {
-        let text = &doc.text;
-        let before_word = text.get(..word_start)?;
-        let lt = before_word.rfind('<')?;
-        if before_word.rfind('>').is_some_and(|gt| gt > lt) {
-            return None;
-        }
-        let tag_start = lt + 1;
-        let region = text.get(tag_start..)?;
-        let leading = region.len() - region.trim_start().len();
-        let name_start = tag_start + leading;
-        let rest = text.get(name_start..)?;
-        if rest.starts_with('/') || rest.starts_with('!') || rest.starts_with('?') {
-            return None;
-        }
-        let name_len = rest
-            .char_indices()
-            .take_while(|(_, c)| c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
-            .last()
-            .map(|(i, c)| i + c.len_utf8())
-            .unwrap_or(0);
-        if name_len == 0 {
-            return None;
-        }
-        let tag_qname = &text[name_start..name_start + name_len];
-        if word_start >= name_start && word_start < name_start + name_len {
-            let short = tag_qname.rsplit(':').next().unwrap_or(tag_qname);
-            return self.request_decompile_location(
-                format!("T|{short}"),
-                DecompileKind::Type { name: short.to_string() },
-                &doc.path,
-            );
-        }
-
-        // Attribute name under the caret inside the current tag.
-        let mut token_start = word_start;
-        while token_start > tag_start {
-            let Some(prev) = text[..token_start].chars().next_back() else { break };
-            if prev.is_whitespace() || prev == '<' {
-                break;
-            }
-            token_start -= prev.len_utf8();
-        }
-        if token_start < name_start + name_len {
-            return None;
-        }
-        let mut token_end = word_start;
-        while token_end < text.len() {
-            let Some(ch) = text[token_end..].chars().next() else { break };
-            if ch.is_whitespace() || matches!(ch, '=' | '>' | '<' | '/' | '"' | '\'') {
-                break;
-            }
-            token_end += ch.len_utf8();
-        }
-        let token = text.get(token_start..token_end)?;
-        if token.contains('{') || token.contains('"') || token.contains('\'') || token.starts_with('/') {
-            return None;
-        }
-        let after = text.get(token_end..)?.trim_start();
-        if !after.starts_with('=') {
-            return None;
-        }
-
-        let owner_short = tag_qname.rsplit(':').next().unwrap_or(tag_qname);
-        if let Some(dot) = token.rfind('.') {
-            let owner = &token[..dot];
-            let member = &token[dot + 1..];
-            let dot_abs = token_start + dot;
-            if word_start + word.len() <= dot_abs {
-                let owner_short = owner.rsplit(':').next().unwrap_or(owner);
-                return self.request_decompile_location(
-                    format!("T|{owner_short}"),
-                    DecompileKind::Type { name: owner_short.to_string() },
-                    &doc.path,
-                );
-            }
-            if owner.starts_with("x:") || owner.starts_with("mc:") || owner.starts_with("d:") {
-                return None;
-            }
-            let owner_short = owner.rsplit(':').next().unwrap_or(owner);
-            return self.request_decompile_location(
-                format!("M|{owner_short}|{member}"),
-                DecompileKind::Member { owner: owner_short.to_string(), member: member.to_string() },
-                &doc.path,
-            );
-        }
-        if let Some((prefix, _)) = token.split_once(':') {
-            if matches!(prefix, "x" | "mc" | "d" | "design" | "xmlns" | "xml") {
-                return None;
-            }
-        }
-        self.request_decompile_location(
-            format!("M|{owner_short}|{token}"),
-            DecompileKind::Member { owner: owner_short.to_string(), member: token.to_string() },
-            &doc.path,
-        )
     }
 }
 
@@ -3248,7 +3655,9 @@ fn csharp_diagnostics(doc: &EditorDocument) -> Vec<Diagnostic> {
 
     if symbols.observable_attribute
         && !symbols.uses_component_model
-        && !doc.text.contains("CommunityToolkit.Mvvm.ComponentModel.ObservableProperty")
+        && !doc
+            .text
+            .contains("CommunityToolkit.Mvvm.ComponentModel.ObservableProperty")
     {
         out.push(
             Diagnostic::new(
@@ -3261,7 +3670,9 @@ fn csharp_diagnostics(doc: &EditorDocument) -> Vec<Diagnostic> {
     }
     if symbols.relay_attribute
         && !symbols.uses_input
-        && !doc.text.contains("CommunityToolkit.Mvvm.Input.RelayCommand")
+        && !doc
+            .text
+            .contains("CommunityToolkit.Mvvm.Input.RelayCommand")
     {
         out.push(
             Diagnostic::new(
@@ -3296,7 +3707,12 @@ fn csharp_diagnostics(doc: &EditorDocument) -> Vec<Diagnostic> {
     }
 
     let mut known_members: HashSet<String> = HashSet::new();
-    for member in symbols.properties.iter().chain(symbols.commands.iter()).chain(symbols.hooks.iter()) {
+    for member in symbols
+        .properties
+        .iter()
+        .chain(symbols.commands.iter())
+        .chain(symbols.hooks.iter())
+    {
         known_members.insert(member.name.clone());
     }
     for method in &symbols.methods {
@@ -3308,7 +3724,9 @@ fn csharp_diagnostics(doc: &EditorDocument) -> Vec<Diagnostic> {
                 Diagnostic::new(
                     find_range(&doc.text, can_execute),
                     Severity::Warning,
-                    format!("`{can_execute}` is used as CanExecute but is not declared in this file."),
+                    format!(
+                        "`{can_execute}` is used as CanExecute but is not declared in this file."
+                    ),
                 )
                 .code("AVMVVM005"),
             );
@@ -3337,7 +3755,12 @@ fn csharp_diagnostics(doc: &EditorDocument) -> Vec<Diagnostic> {
 }
 
 impl Providers for Main {
-    fn completion(&mut self, doc: &EditorDocument, at: Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
+    fn completion(
+        &mut self,
+        doc: &EditorDocument,
+        at: Position,
+        _trigger: Option<&str>,
+    ) -> Vec<CompletionItem> {
         match doc.language.as_str() {
             "csharp" | "cs" => self.csharp_completion(doc, at),
             "axaml" | "xaml" => self.axaml_completion(doc, at),
@@ -3368,16 +3791,14 @@ impl DiagnosticsProvider for Main {
 
 impl Plugin for Main {
     fn activate(&mut self, ctx: &Context) -> Result<(), Error> {
-        self.preview_layout = load_preview_layout();
         self.decompile_index = load_decompile_index();
-        let enabled = preview_enabled();
-        self.preview_disabled = !enabled;
-        publish_preview_context(enabled);
+        self.preview_disabled = !preview_enabled();
         // Follow the focused/previewed document and the preview setting. Subscribing
         // is best-effort so an older host without some event kinds still works.
         for kind in [
             EventKind::EditorFocused,
             EventKind::FileOpened,
+            EventKind::FileClosed,
             EventKind::SettingsChanged,
             EventKind::ProjectClosed,
         ] {
@@ -3389,7 +3810,10 @@ impl Plugin for Main {
         if ctx.has("process:dotnet") {
             if let Ok(dir) = host::fs::plugin_dir() {
                 if let Err(e) = ensure_decompiler(&dir) {
-                    host::log(LogLevel::Debug, &format!("Cannot extract the decompiler helper: {e}"));
+                    host::log(
+                        LogLevel::Debug,
+                        &format!("Cannot extract the decompiler helper: {e}"),
+                    );
                 }
             }
             ensure_axsg_lsp();
@@ -3400,17 +3824,25 @@ impl Plugin for Main {
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         for event in events {
             match event {
-                Event::EditorFocused(Some(path)) if is_axaml(path) => {
+                Event::EditorFocused(path) => {
                     if let Some(project) = ctx.project() {
-                        self.on_active_editor(&project, path);
+                        match path {
+                            Some(path) if is_axaml(path) => self.on_active_editor(&project, path),
+                            Some(_) => self.on_non_axaml_editor(&project),
+                            None => {}
+                        }
                     }
                 }
-                Event::FileOpened(path) if is_axaml(path) => {
+                Event::FileOpened(path) => {
                     // Backup for hosts that only report file-opened: act when the file
                     // is also the focused editor.
                     if let Some(project) = ctx.project() {
-                        if active_axaml_from_editors().is_some_and(|active| same_path(&active, path)) {
-                            self.on_active_editor(&project, path);
+                        if host::open_editors().is_ok_and(|editors| editors.iter().any(|editor| editor.active && same_path(&editor.path, path))) {
+                            if is_axaml(path) {
+                                self.on_active_editor(&project, path);
+                            } else {
+                                self.on_non_axaml_editor(&project);
+                            }
                         }
                     }
                 }
@@ -3419,124 +3851,51 @@ impl Plugin for Main {
                     self.windows.remove(&key);
                     self.sessions.remove(&key);
                 }
-                Event::Timer(id) if id == DECOMPILE_TIMER => {
-                    self.on_decompile_timer(ctx);
-                }
-                Event::Timer(id) if id == PREVIEW_RELAYOUT_TIMER => {
-                    if self.preview_layout == PreviewLayout::PreviewOnly && preview_enabled() {
-                        if let Some(project) = ctx.project() {
-                            let key = project_key(&project);
-                            let path = ctx
-                                .editor()
-                                .filter(|editor| is_axaml(&editor.path()))
-                                .map(|editor| editor.path())
-                                .or_else(|| self.windows.get(&key).and_then(|state| state.active_xaml.clone()))
-                                .or_else(active_axaml_from_editors);
-                            if let Some(path) = path {
-                                self.place_preview_tab(&key, &path, TabPlacement::Active, true);
+                Event::Other { kind, data } if kind == "file-closed" => {
+                    if let (Some(project), Ok(closed)) = (ctx.project(), serde_json::from_str::<String>(data)) {
+                        let key = project_key(&project);
+                        if self.windows.get(&key).and_then(|state| state.active_xaml.as_deref()).is_some_and(|active| same_path(active, &closed)) {
+                            match active_axaml_from_editors().filter(|path| !same_path(path, &closed)) {
+                                Some(path) => self.on_active_editor(&project, &path),
+                                None => self.on_non_axaml_editor(&project),
                             }
                         }
                     }
                 }
+                Event::Timer(id) if id == DECOMPILE_TIMER => {
+                    self.on_decompile_timer(ctx);
+                }
+                Event::Timer(id) if id == PREVIEW_IDLE_TIMER => self.reap_idle_previewers(),
                 Event::Other { kind, .. } if kind == "settings-changed" => {
-                    self.handle_preview_settings_changed(ctx);
+                    self.mvvm.files.clear();
+                    if !preview_enabled() { self.enter_preview_disabled(); }
                 }
                 _ => {}
             }
         }
+        self.kick_decompile_queue();
     }
 
-    fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn run_command(
+        &mut self,
+        id: &str,
+        ctx: &Invocation,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         match id {
-            "preview" => {
+            "preview" | "restart-preview" => {
                 if !preview_enabled() {
+                    self.enter_preview_disabled();
                     host::notify(NotificationLevel::Info, "Avalonia", preview_disabled_notice());
                     let _ = host::open_settings(None);
-                    return Ok(None);
-                }
-                let Some(editor) = ctx.editor().filter(|editor| is_axaml(&editor.path())) else {
-                    host::notify(NotificationLevel::Info, "Avalonia", "Open an .axaml file, then run Avalonia: Preview Current XAML.");
-                    return Ok(None);
-                };
-                let Some(project) = ctx.project() else {
-                    host::notify(NotificationLevel::Info, "Avalonia", "Open a folder to preview Avalonia XAML.");
-                    return Ok(None);
-                };
-                let path = editor.path();
-                let key = project_key(&project);
-                {
-                    let state = self.touch_window(&key, &project);
-                    state.active_xaml = Some(path.clone());
-                }
-                if self.preview_disabled {
-                    self.preview_disabled = false;
-                    self.builds.clear();
-                }
-                if self.preview_layout == PreviewLayout::EditorOnly {
-                    // Explicitly asking for the preview switches the global layout back.
-                    self.preview_layout = PreviewLayout::Split;
-                    save_preview_layout(self.preview_layout);
-                }
-                match self.preview_layout {
-                    PreviewLayout::PreviewOnly => self.place_preview_tab(&key, &path, TabPlacement::Active, true),
-                    _ => self.place_preview_tab(&key, &path, TabPlacement::BesideRight, true),
-                }
-                Ok(None)
-            }
-            "restart-preview" => {
-                if !preview_enabled() {
-                    self.stop_all_sessions();
-                    self.builds.clear();
-                    self.preview_disabled = true;
-                    host::notify(NotificationLevel::Info, "Avalonia", preview_disabled_notice());
-                    let _ = host::open_settings(None);
-                    return Ok(None);
-                }
-                let Some(project) = ctx.project() else {
-                    self.stop_all_sessions();
-                    self.builds.clear();
-                    return Ok(None);
-                };
-                let key = project_key(&project);
-                self.stop_session(&key);
-                self.builds.clear();
-                if self.preview_layout == PreviewLayout::EditorOnly {
-                    host::notify(
-                        NotificationLevel::Info,
-                        "Avalonia",
-                        "The preview is in Editor Only layout. Run Avalonia: Preview Layout… to show it again.",
-                    );
-                    return Ok(None);
-                }
-                let active = ctx
-                    .editor()
-                    .filter(|editor| is_axaml(&editor.path()))
-                    .map(|editor| editor.path())
-                    .or_else(|| self.windows.get(&key).and_then(|state| state.active_xaml.clone()))
-                    .or_else(active_axaml_from_editors);
-                if let Some(path) = active {
-                    {
-                        let state = self.touch_window(&key, &project);
-                        state.active_xaml = Some(path.clone());
+                } else if let (Some(project), Some(path)) = (ctx.project(), focused_axaml(ctx)) {
+                    if id == "restart-preview" {
+                        self.reset_preview(&project_key(&project), &path);
+                    } else {
+                        host::notify(NotificationLevel::Info, "Avalonia", "Choose Editor and Preview or Preview Only in the AXAML editor header.");
                     }
-                    self.open_or_follow_preview_tab(&key, &path, false);
-                    post_page(json!({ "op": "wake" }));
-                }
-                Ok(None)
-            }
-            "preview-layout" => {
-                let Some(choice) = host::pick(
-                    "Avalonia: Preview layout",
-                    &[
-                        PickItem::new("editor", "Editor Only").description("Close the preview tab and show only the editor"),
-                        PickItem::new("split", "Editor and Preview").description("Open the preview beside the editor on the right"),
-                        PickItem::new("preview", "Preview Only").description("Show the preview in the editor group"),
-                    ],
-                )? else {
-                    return Ok(None);
-                };
-                if let Some(layout) = PreviewLayout::parse(&choice) {
-                    self.apply_preview_layout(ctx, layout);
+                } else {
+                    host::notify(NotificationLevel::Info, "Avalonia", "Open an .axaml file to preview it.");
                 }
                 Ok(None)
             }
@@ -3553,30 +3912,23 @@ impl Plugin for Main {
 }
 
 impl Views for Main {
-    fn render(&mut self, _view: &str, _viewport: Option<Viewport>, _ctx: &Invocation) -> Result<View, Error> {
-        // The preview is a web tab declared under [[contributes.webTabs]].
-        Ok(View::new(Body::Message("Avalonia Preview".into())))
+    fn render(
+        &mut self,
+        view: &str,
+        _viewport: Option<Viewport>,
+        _ctx: &Invocation,
+    ) -> Result<View, Error> {
+        Ok(View::new(Body::Message(if view == PREVIEW_EDITOR_ID {
+            "Avalonia Preview".into()
+        } else {
+            "".into()
+        })))
     }
 
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
-        if view != PREVIEW_TAB_ID {
-            return Ok(());
-        }
-        if let Some(message) = event.tab_message() {
-            if message.key == PREVIEW_TAB_KEY {
-                self.handle_preview_message(&message.text, ctx);
-            }
-        } else if let Some(visibility) = event.tab_visibility() {
-            if visibility.key == PREVIEW_TAB_KEY && visibility.visible {
-                if let Some(project) = ctx.project() {
-                    let key = project_key(&project);
-                    let state = self.touch_window(&key, &project);
-                    state.preview_open = true;
-                }
-            }
-        } else if let Some(key) = event.tab_closed() {
-            if key == PREVIEW_TAB_KEY {
-                self.handle_tab_closed(ctx);
+        if view == PREVIEW_EDITOR_ID {
+            if let ViewEvent::Message(text) = event {
+                self.handle_preview_message(&text, ctx);
             }
         }
         Ok(())
@@ -3589,7 +3941,18 @@ fn forward_input_message(message: &Value) -> Result<String, Error> {
     let Some(kind) = message.get("kind").and_then(Value::as_str) else {
         return Err(Error::Failed("input event without kind".into()));
     };
-    let allowed = ["x", "y", "dx", "dy", "button", "key", "physicalKey", "keySymbol", "text", "modifiers"];
+    let allowed = [
+        "x",
+        "y",
+        "dx",
+        "dy",
+        "button",
+        "key",
+        "physicalKey",
+        "keySymbol",
+        "text",
+        "modifiers",
+    ];
     let mut fields = serde_json::Map::new();
     for key in allowed {
         if let Some(value) = message.get(key) {
@@ -3609,8 +3972,79 @@ mod tests {
 
     #[test]
     fn relative_xaml_paths_use_forward_slashes() {
-        assert_eq!(rel_in_project(r"D:\src\App", r"D:\src\App\Views\MainWindow.axaml"), "/Views/MainWindow.axaml");
-        assert_eq!(rel_in_project("/home/me/App", "/home/me/App/Views/Main.axaml"), "/Views/Main.axaml");
+        assert_eq!(
+            rel_in_project(r"D:\src\App", r"D:\src\App\Views\MainWindow.axaml"),
+            "/Views/MainWindow.axaml"
+        );
+        assert_eq!(
+            rel_in_project("/home/me/App", "/home/me/App/Views/Main.axaml"),
+            "/Views/Main.axaml"
+        );
+        assert_eq!(rel_in_project("/src/A", "/中文/Main.axaml"), "/Main.axaml");
+    }
+
+    #[test]
+    fn numeric_settings_use_defaults_and_clamp_to_supported_ranges() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install();
+        assert_eq!(setting_integer("preview.xamlDebounceMs", 180, 50, 1000), 180);
+        host.set_setting("preview.xamlDebounceMs", "25");
+        assert_eq!(setting_integer("preview.xamlDebounceMs", 180, 50, 1000), 50);
+        host.set_setting("preview.xamlDebounceMs", "250");
+        assert_eq!(setting_integer("preview.xamlDebounceMs", 180, 50, 1000), 250);
+        host.set_setting("preview.xamlDebounceMs", "5000");
+        assert_eq!(setting_integer("preview.xamlDebounceMs", 180, 50, 1000), 1000);
+    }
+
+    #[test]
+    fn axaml_errors_follow_ide_language_and_clear_after_unsaved_fix() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install().with_capabilities(&[]);
+        let path = "/project/Views/Example.axaml";
+        let mut plugin = Main::default();
+        host.open_editor(path, "axaml", "<Grid><TextBlock />", &[]);
+        host.set_locale("zh-CN");
+        host.refresh_diagnostics(&mut plugin);
+        assert!(host.provider_diagnostics()[path][0].message.contains("未闭合"));
+        host.set_locale("en-US");
+        host.refresh_diagnostics(&mut plugin);
+        assert_eq!(host.provider_diagnostics()[path][0].code.as_deref(), Some("AVXAML100"));
+        assert!(!host.provider_diagnostics()[path][0].message.contains("未闭合"));
+        host.type_in_editor("</Grid>");
+        host.refresh_diagnostics(&mut plugin);
+        assert!(!host.provider_diagnostics().contains_key(path));
+        assert!(host.process_runs().is_empty());
+    }
+
+    #[test]
+    fn resolves_nearest_csproj_in_large_windows_workspace() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install();
+        let root = "E:/workspace/示例";
+        host.set_project_root(Some(root));
+        host.add_file("Workspace.csproj", "<Project />");
+        for number in 0..510 {
+            host.add_file(&format!("A{number:03}/Other.csproj"), "<Project />");
+        }
+        host.add_file("Z模块/桌面/Shell.App.csproj", "<Project />");
+        host.add_file("Z模块/桌面/Views/Child/Child.csproj", "<Project />");
+        let project = host.invocation().project().unwrap();
+        let path = r"e:/workspace/示例/Z模块/桌面/Views\ArchiveAddView.axaml";
+        assert_eq!(find_csproj(&project, path).unwrap(), "E:/workspace/示例/Z模块/桌面/Shell.App.csproj");
+        assert!(find_csproj(&project, "E:/workspace/示例-other/Main.axaml").is_err());
+    }
+
+    #[test]
+    fn prefers_project_named_after_its_folder_and_rejects_ambiguous_siblings() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install();
+        host.add_file("Module/Alpha.csproj", "<Project />");
+        host.add_file("Module/Beta.csproj", "<Project />");
+        let project = host.invocation().project().unwrap();
+        let path = "/project/Module/Views/Main.axaml";
+        assert!(find_csproj(&project, path).unwrap_err().to_string().contains("Multiple .csproj"));
+        host.add_file("Module/Module.csproj", "<Project />");
+        assert_eq!(find_csproj(&project, path).unwrap(), "/project/Module/Module.csproj");
     }
 
     #[test]
@@ -3618,19 +4052,44 @@ mod tests {
         let json = r#"{
           "Properties": {
             "TargetPath": "D:\\src\\App\\bin\\Debug\\net11.0\\App.dll",
-            "AvaloniaPreviewerNetCoreToolPath": "D:\\nuget\\avalonia\\12.2.2\\tools\\net8.0\\designer\\Avalonia.Designer.HostApp.dll"
+            "AvaloniaPreviewerNetCoreToolPath": "D:\\nuget\\avalonia\\12.2.2\\tools\\net8.0\\designer\\Avalonia.Designer.HostApp.dll",
+            "OutputType": "WinExe"
           }
         }"#;
         let info = parse_props(json, r"D:\src\App\App.csproj").expect("properties");
         assert!(info.target_path.ends_with("App.dll"));
         assert!(info.host_app.ends_with("Avalonia.Designer.HostApp.dll"));
+        assert!(info.executable);
+    }
+
+    #[test]
+    fn recognizes_desktop_startup_project_for_referenced_library() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install();
+        let invocation = host.invocation();
+        let project = invocation.project().unwrap();
+        let library = "/project/Library/Views.csproj";
+        let startup = "/project/Sample/Desktop.csproj";
+        host.add_file(library, "<Project />");
+        host.add_file(startup, r#"<Project><PropertyGroup><OutputType>WinExe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include='..\Library\Views.csproj' /></ItemGroup></Project>"#);
+        host.add_file("/project/Other/Other.csproj", r#"<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include="../Library/Other.csproj" /></ItemGroup></Project>"#);
+        assert_eq!(preview_startup_project(&project, library).unwrap(), startup);
     }
 
     #[test]
     fn relay_command_names_follow_source_generator_rules() {
-        assert_eq!(generated_command_names("GreetUser", false, false), ["GreetUserCommand"]);
-        assert_eq!(generated_command_names("GreetUserAsync", true, false), ["GreetUserCommand"]);
-        assert_eq!(generated_command_names("OnSave", false, false), ["SaveCommand"]);
+        assert_eq!(
+            generated_command_names("GreetUser", false, false),
+            ["GreetUserCommand"]
+        );
+        assert_eq!(
+            generated_command_names("GreetUserAsync", true, false),
+            ["GreetUserCommand"]
+        );
+        assert_eq!(
+            generated_command_names("OnSave", false, false),
+            ["SaveCommand"]
+        );
         assert_eq!(
             generated_command_names("DoWorkAsync", true, true),
             ["DoWorkCommand", "DoWorkCancelCommand"]
@@ -3663,7 +4122,12 @@ public partial class MainViewModel : ObservableObject
         assert!(symbols.properties.iter().any(|m| m.name == "Name"));
         assert!(symbols.hooks.iter().any(|m| m.name == "OnNameChanged"));
         assert!(symbols.commands.iter().any(|m| m.name == "SaveCommand"));
-        assert!(symbols.commands.iter().any(|m| m.name == "DoWorkCancelCommand"));
+        assert!(
+            symbols
+                .commands
+                .iter()
+                .any(|m| m.name == "DoWorkCancelCommand")
+        );
         assert!(symbols.can_execute.iter().any(|n| n == "CanSave"));
         assert!(symbols.notified_commands.iter().any(|n| n == "SaveCommand"));
     }
@@ -3678,15 +4142,25 @@ public partial class MainViewModel : ObservableObject
             text: source.into(),
         };
         let diagnostics = csharp_diagnostics(&doc);
-        assert!(diagnostics.iter().any(|d| d.code.as_deref() == Some("AVMVVM001")));
-        assert!(diagnostics.iter().any(|d| d.code.as_deref() == Some("AVMVVM003")));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("AVMVVM001"))
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("AVMVVM003"))
+        );
     }
 
     #[test]
     fn parses_project_view_command_paths() {
         assert_eq!(command_path(Some(r"/p/Views")), Some("/p/Views".into()));
         assert_eq!(
-            command_path(Some(r#"{"path":"/p/Views/UserControl1.axaml","paths":["/p/Views/UserControl1.axaml"]}"#)),
+            command_path(Some(
+                r#"{"path":"/p/Views/UserControl1.axaml","paths":["/p/Views/UserControl1.axaml"]}"#
+            )),
             Some("/p/Views/UserControl1.axaml".into())
         );
         assert_eq!(
@@ -3694,24 +4168,37 @@ public partial class MainViewModel : ObservableObject
             Some("/p/Views".into())
         );
         assert_eq!(command_path(Some(r#""/p/Views""#)), Some("/p/Views".into()));
-        assert_eq!(command_path(Some(r#"["/p/Views"]"#)), Some("/p/Views".into()));
+        assert_eq!(
+            command_path(Some(r#"["/p/Views"]"#)),
+            Some("/p/Views".into())
+        );
     }
 
     #[test]
     fn infers_namespace_segments() {
         assert_eq!(
-            extract_root_namespace("<Project>\n  <RootNamespace>My.App</RootNamespace>\n</Project>"),
+            extract_root_namespace(
+                "<Project>\n  <RootNamespace>My.App</RootNamespace>\n</Project>"
+            ),
             Some("My.App".into())
         );
         assert_eq!(
-            extract_root_namespace("<Project>\n  <RootNamespace>\n    My.App\n  </RootNamespace>\n</Project>"),
+            extract_root_namespace(
+                "<Project>\n  <RootNamespace>\n    My.App\n  </RootNamespace>\n</Project>"
+            ),
             Some("My.App".into())
         );
-        assert_eq!(expand_root_namespace("$(MSBuildProjectName).Views", "Demo"), "Demo.Views");
+        assert_eq!(
+            expand_root_namespace("$(MSBuildProjectName).Views", "Demo"),
+            "Demo.Views"
+        );
         assert_eq!(sanitize_namespace_segment("View Models"), "View_Models");
         assert_eq!(sanitize_namespace_segment("2d"), "_2d");
         assert_eq!(sanitize_namespace_segment("视图"), "视图");
-        assert_eq!(relative_dir(r"D:\src\App", r"D:\src\App\Views\Shared"), "Views/Shared");
+        assert_eq!(
+            relative_dir(r"D:\src\App", r"D:\src\App\Views\Shared"),
+            "Views/Shared"
+        );
         assert_eq!(relative_dir("D:/src/App", "D:/src/App"), "");
         assert_eq!(relative_dir("D:/src/App", "D:/src/App2/Views"), "");
         assert_eq!(relative_dir("D:/src/App", "d:/SRC/app/Views"), "Views");
@@ -3738,10 +4225,55 @@ public partial class MainViewModel : ObservableObject
     }
 
     #[test]
+    fn provider_completes_axaml_literal_values() {
+        let source = "<StackPanel HorizontalAlignment=\"cen\" />";
+        let doc = EditorDocument {
+            path: "/project/Example.axaml".into(),
+            language: "axaml".into(),
+            version: 1,
+            text: source.into(),
+        };
+        let at = text::position(source, source.find("cen").unwrap() + "cen".len());
+        let items = Main::default().completion(&doc, at, None);
+        let center = items.iter().find(|item| item.label == "Center").unwrap();
+        assert_eq!(center.filter_text.as_deref(), Some("center"));
+        assert_eq!(center.insert_text, "Center");
+    }
+
+    #[test]
+    fn decompile_index_ignores_sources_generated_without_documentation() {
+        use openidea_plugin::mock::MockHost;
+        let _host = MockHost::install();
+        let dir = host::fs::plugin_dir().unwrap();
+        let old = CachedLocation {
+            path: join(&dir, "AvaloniaDecompiled-Old.cs"),
+            line: 1,
+            col: 0,
+            width: 3,
+        };
+        let new = CachedLocation {
+            path: decompiled_file_path("New").unwrap(),
+            ..old.clone()
+        };
+        let index = HashMap::from([("T|Old", old), ("T|New", new)]);
+        host::fs::write_file(
+            &decompile_index_path().unwrap(),
+            &serde_json::to_string(&index).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_decompile_index();
+        assert!(!loaded.contains_key("T|Old"));
+        assert!(loaded.contains_key("T|New"));
+    }
+
+    #[test]
     fn locates_xaml_words_and_attribute_values() {
         let line = r#"<Button Command="{Binding OpenWebUrlCommand}" Click="OnOpenClick" />"#;
         let binding_at = line.find("WebUrl").unwrap();
-        assert_eq!(xaml_word_at(line, binding_at).unwrap().2, "OpenWebUrlCommand");
+        assert_eq!(
+            xaml_word_at(line, binding_at).unwrap().2,
+            "OpenWebUrlCommand"
+        );
         let attr = attribute_value_at(line, binding_at).unwrap();
         assert_eq!(attr.0, "Command");
         assert!(attr.1.starts_with("{Binding"));
@@ -3775,10 +4307,30 @@ namespace Demo.ViewModels
     }
 }"#;
         let symbols = scan_mvvm(source);
-        assert!(symbols.types.iter().any(|t| t.name == "MainWindowViewModel" && t.line == 4));
-        assert!(symbols.declarations.iter().any(|m| m.name == "Greeting" && m.line == 6));
-        assert!(symbols.declarations.iter().any(|m| m.name == "OpenWebUrl" && m.line == 11));
-        assert!(symbols.properties.iter().any(|m| m.name == "Url" && m.line == 9));
+        assert!(
+            symbols
+                .types
+                .iter()
+                .any(|t| t.name == "MainWindowViewModel" && t.line == 4)
+        );
+        assert!(
+            symbols
+                .declarations
+                .iter()
+                .any(|m| m.name == "Greeting" && m.line == 6)
+        );
+        assert!(
+            symbols
+                .declarations
+                .iter()
+                .any(|m| m.name == "OpenWebUrl" && m.line == 11)
+        );
+        assert!(
+            symbols
+                .properties
+                .iter()
+                .any(|m| m.name == "Url" && m.line == 9)
+        );
     }
 
     #[test]
@@ -3793,9 +4345,14 @@ public partial class MainWindow : Window
 
     public string Title { get; set; } = "";
 }"#;
-        let method = find_csharp_member(source, "/p/MainWindow.axaml.cs", "OnOpenClick", true).unwrap();
-        assert_eq!((method.range.start.line, method.range.start.character), (4, 17));
-        let property = find_csharp_member(source, "/p/MainWindow.axaml.cs", "Title", false).unwrap();
+        let method =
+            find_csharp_member(source, "/p/MainWindow.axaml.cs", "OnOpenClick", true).unwrap();
+        assert_eq!(
+            (method.range.start.line, method.range.start.character),
+            (4, 17)
+        );
+        let property =
+            find_csharp_member(source, "/p/MainWindow.axaml.cs", "Title", false).unwrap();
         assert_eq!(property.range.start.line, 8);
         let ty = find_csharp_type(source, "/p/MainWindow.axaml.cs", "MainWindow").unwrap();
         assert_eq!((ty.range.start.line, ty.range.start.character), (2, 21));
@@ -3897,7 +4454,10 @@ namespace Demo.Views
         };
         let at = text::position(&typed, typed.find("url}").unwrap() + 3);
         let items = main.axaml_completion(&doc, at);
-        let item = items.iter().find(|i| i.label == "Url").expect("Url completion");
+        let item = items
+            .iter()
+            .find(|i| i.label == "Url")
+            .expect("Url completion");
         assert_eq!(item.filter_text.as_deref(), Some("url"));
     }
 
@@ -3915,7 +4475,8 @@ namespace Demo.Views
         assert!(updated.contains("# keep me"), "{updated}");
         assert!(updated.contains("interpreter = \"python\""), "{updated}");
 
-        let on = with_case_insensitive_completion("[editor.completion]\nmatchCase = true\n").unwrap();
+        let on =
+            with_case_insensitive_completion("[editor.completion]\nmatchCase = true\n").unwrap();
         assert!(on.contains("matchCase = false"), "{on}");
         assert!(!on.contains("matchCase = true"), "{on}");
     }
@@ -3943,19 +4504,23 @@ namespace Demo.Views
             text: axaml.into(),
         };
         let mut main = Main::default();
-        let at = |needle: &str, extra: usize| text::position(&axaml, axaml.find(needle).unwrap() + extra);
+        let at = |needle: &str, extra: usize| {
+            text::position(&axaml, axaml.find(needle).unwrap() + extra)
+        };
 
         // No decompiled cache yet: no location is returned and no metadata stub is
         // generated; the request is queued for the background decompiler.
         let class = main.definition(&doc, at("<Button", 2));
-        assert!(class.is_empty(), "uncached clicks are answered asynchronously");
+        assert!(
+            class.is_empty(),
+            "uncached clicks are answered asynchronously"
+        );
         assert_eq!(main.pending_decompiles.len(), 1);
         assert_eq!(main.pending_decompiles[0].key, "T|Button");
 
         // Once the background decompiler has produced a file and cached the symbol,
         // Go to Definition returns the decompiled location directly.
-        let dir = host::fs::plugin_dir().unwrap();
-        let path = join(&dir, "AvaloniaDecompiled-Avalonia.Controls.Button.cs");
+        let path = decompiled_file_path("Avalonia.Controls.Button").unwrap();
         let source = r#"using Avalonia.Controls;
 using Avalonia.Input;
 namespace Avalonia.Controls
@@ -3973,7 +4538,12 @@ namespace Avalonia.Controls
         let command_col = (command_line_text.find(" Command {").unwrap() + 1) as u32;
         main.decompile_index.insert(
             "T|Button".into(),
-            CachedLocation { path: path.clone(), line: 4, col: 17, width: 6 },
+            CachedLocation {
+                path: path.clone(),
+                line: 4,
+                col: 17,
+                width: 6,
+            },
         );
         let class = main.definition(&doc, at("<Button", 2));
         assert_eq!(class.len(), 1, "Button should resolve to decompiled source");
@@ -3982,18 +4552,32 @@ namespace Avalonia.Controls
 
         let command = main.definition(&doc, at("Command=", 3));
         assert!(command.is_empty(), "uncached member queues decompilation");
-        assert!(main.pending_decompiles.iter().any(|r| r.key == "M|Button|Command"));
+        assert!(
+            main.pending_decompiles
+                .iter()
+                .any(|r| r.key == "M|Button|Command")
+        );
         main.decompile_index.insert(
             "M|Button|Command".into(),
-            CachedLocation { path: path.clone(), line: command_line, col: command_col, width: 7 },
+            CachedLocation {
+                path: path.clone(),
+                line: command_line,
+                col: command_col,
+                width: 7,
+            },
         );
         let command = main.definition(&doc, at("Command=", 3));
-        assert_eq!(command.len(), 1, "Command should resolve to decompiled source");
+        assert_eq!(
+            command.len(),
+            1,
+            "Command should resolve to decompiled source"
+        );
         assert_eq!(command[0].range.start.line, command_line);
         assert_eq!(command[0].range.start.character, command_col);
 
         // Applying the project preference writes .openidea/settings.toml once.
-        let settings = apply_case_insensitive_completion(&host_project(&doc.path)).expect("settings update");
+        let settings =
+            apply_case_insensitive_completion(&host_project(&doc.path)).expect("settings update");
         assert_eq!(settings, "/project/.openidea/settings.toml");
         let written = host_project(&doc.path).read_file(&settings).unwrap();
         assert!(written.contains("matchCase = false"), "{written}");
@@ -4007,8 +4591,14 @@ namespace Avalonia.Controls
 
     #[test]
     fn compares_paths_across_separator_styles_and_case() {
-        assert!(same_path(r"D:\src\App\Views\Main.axaml", "d:/src/app/views/main.axaml"));
-        assert!(!same_path("D:/src/App/Views/A.axaml", "D:/src/App/Views/B.axaml"));
+        assert!(same_path(
+            r"D:\src\App\Views\Main.axaml",
+            "d:/src/app/views/main.axaml"
+        ));
+        assert!(!same_path(
+            "D:/src/App/Views/A.axaml",
+            "D:/src/App/Views/B.axaml"
+        ));
     }
 
     #[test]
@@ -4022,7 +4612,8 @@ namespace Avalonia.Controls
             "modifiers": ["LeftMouseButton"],
             "evil": "quit"
         });
-        let forwarded: Value = serde_json::from_str(&forward_input_message(&message).unwrap()).unwrap();
+        let forwarded: Value =
+            serde_json::from_str(&forward_input_message(&message).unwrap()).unwrap();
         assert_eq!(forwarded["op"], "input");
         assert_eq!(forwarded["kind"], "pointerDown");
         assert_eq!(forwarded["x"], 12.5);
@@ -4033,79 +4624,140 @@ namespace Avalonia.Controls
     }
 
     #[test]
-    fn preview_layout_is_global_and_editor_only_closes_the_tab() {
+    fn preview_failure_pauses_builds_until_retry() {
         use openidea_plugin::mock::MockHost;
         let host = MockHost::install();
         host.set_project_root(Some("/project"));
+        let path = "/project/Views/Example.axaml";
+        let invocation = host.invocation();
+        let project = invocation.project().unwrap();
         let mut main = Main::default();
-        let inv = host.invocation();
-        let axaml = "/project/Views/MainWindow.axaml";
-
-        // Focusing an .axaml opens the preview web tab beside the editor by default.
-        main.handle_events(&[Event::EditorFocused(Some(axaml.into()))], &inv);
-        let tabs = host.web_tabs();
-        let tab = tabs.get(&(PREVIEW_TAB_ID.into(), PREVIEW_TAB_KEY.into())).expect("preview tab opened");
-        assert_eq!(tab.placement, TabPlacement::BesideRight);
-        assert!(!tab.focus);
-
-        // The Editor Only button in the preview toolbar closes the tab and remembers the choice.
-        main.handle(
-            PREVIEW_TAB_ID,
-            ViewEvent::from_tab_message(PREVIEW_TAB_KEY, r#"{"op":"layout","mode":"editor"}"#),
-            &inv,
-        )
-        .unwrap();
-        assert_eq!(main.preview_layout, PreviewLayout::EditorOnly);
-        assert!(host.web_tabs().is_empty());
-        assert!(host.closed_web_tabs().contains(&(PREVIEW_TAB_ID.into(), PREVIEW_TAB_KEY.into())));
-        assert_eq!(load_preview_layout(), PreviewLayout::EditorOnly);
-
-        // Focusing another .axaml in Editor Only does not reopen the tab.
-        main.handle_events(&[Event::EditorFocused(Some("/project/Views/LoginView.axaml".into()))], &inv);
-        assert!(host.web_tabs().is_empty());
-
-        // Layout choices are global: Preview Only moves the tab to the active group with focus.
-        main.apply_preview_layout(&inv, PreviewLayout::PreviewOnly);
-        let tabs = host.web_tabs();
-        let tab = tabs.get(&(PREVIEW_TAB_ID.into(), PREVIEW_TAB_KEY.into())).expect("preview tab reopened");
-        assert_eq!(tab.placement, TabPlacement::Active);
-        assert!(tab.focus);
-        assert_eq!(load_preview_layout(), PreviewLayout::PreviewOnly);
+        let key = project_key(&project);
+        let other = "/project/Views/Other.axaml";
+        main.fail_preview(&key, other, json!({ "op": "failed", "stage": "xaml", "message": "unrelated failure" }));
+        main.fail_preview(&key, path, json!({ "op": "failed", "stage": "host", "message": "test failure" }));
+        let page = PreviewPage("test");
+        main.poll_preview(&invocation, &key, &project, path, &page);
+        main.poll_preview(&invocation, &key, &project, path, &page);
+        assert!(host.process_runs().is_empty(), "polling must not retry a failed preview");
+        main.reset_preview(&key, path);
+        assert!(main.preview_failure(&key, path).is_none(), "Retry clears the failure latch");
+        assert!(main.preview_failure(&key, other).is_some(), "Retry must not clear an error in another AXAML file");
     }
 
     #[test]
-    fn preview_setting_off_closes_the_preview_tab_without_building() {
+    fn unresolved_compiled_binding_retry_uses_existing_output_only() {
+        use openidea_plugin::{ProcessOutput, mock::MockHost};
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:dotnet"]);
+        let path = "/project/Views/Example.axaml";
+        host.add_file("/project/App.csproj", "<Project />");
+        host.open_editor(path, "axaml", "<Window/>", &[]);
+        host.on_process("dotnet", |args, _| {
+            assert_eq!(args[0], "msbuild", "Retry must only evaluate project properties");
+            Ok(ProcessOutput { status: Some(0), stdout: r#"{"Properties":{"TargetPath":"/project/bin/Debug/App.dll","AvaloniaPreviewerNetCoreToolPath":"/packages/Host.dll","OutputType":"Exe"}}"#.into(), stderr: String::new() })
+        });
+        let invocation = host.invocation();
+        let key = project_key(&invocation.project().unwrap());
+        let mut main = Main::default();
+        main.fail_preview(&key, path, json!({ "op": "failed", "stage": "xaml", "message":
+            "Unable to resolve property or method of name 'Items' on type 'Demo.ViewModel'. Line 276, position 63." }));
+
+        let poll = r#"{"client":"test","op":"poll"}"#;
+        main.handle_preview_message(poll, &invocation);
+        main.handle_preview_message(r#"{"client":"test","op":"build"}"#, &invocation);
+        assert!(host.process_runs().is_empty());
+
+        for file in ["App.dll", "App.runtimeconfig.json", "App.deps.json"] {
+            host.add_file(&format!("/project/bin/Debug/{file}"), "built output");
+        }
+        main.handle_preview_message(r#"{"client":"test","op":"restart"}"#, &invocation);
+        assert!(main.preview_failure(&key, path).is_none());
+        assert!(main.sessions[&key].waiting_since.is_some());
+        main.handle_preview_message(poll, &invocation);
+        assert_eq!(host.process_runs().len(), 1);
+    }
+
+    #[test]
+    fn preview_detects_external_build_and_reuses_one_host_when_switching_pages() {
+        use openidea_plugin::{ProcessOutput, mock::MockHost};
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:dotnet"]);
+        host.set_project_root(Some("/project"));
+        host.add_file("/project/Demo.csproj", "<Project/>");
+        let first = "/project/Views/First.axaml";
+        let second = "/project/Views/Second.axaml";
+        host.open_editor(first, "axaml", "<Window Width=\"180\"/>", &[]);
+        host.on_process("dotnet", |args, _| {
+            assert_eq!(args[0], "msbuild", "opening or switching views must never compile C#");
+            Ok(ProcessOutput { status: Some(0), stdout: json!({ "Properties": {
+                "TargetPath": "/project/bin/Debug/net10.0/Demo.dll",
+                "AvaloniaPreviewerNetCoreToolPath": "/packages/Avalonia.Designer.HostApp.dll",
+                "OutputType": "Exe"
+            }}).to_string(), stderr: String::new() })
+        });
+        let mut main = Main::default();
+        let invocation = host.invocation();
+        let project = invocation.project().unwrap();
+        let key = project_key(&project);
+        let page = PreviewPage("test");
+        main.poll_preview(&invocation, &key, &project, first, &page);
+        assert!(!main.sessions.contains_key(&key));
+        assert!(main.preview_failure(&key, first).is_none());
+        for file in ["Demo.dll", "Demo.runtimeconfig.json", "Demo.deps.json"] {
+            host.add_file(&format!("/project/bin/Debug/net10.0/{file}"), "built output");
+        }
+        main.poll_preview(&invocation, &key, &project, first, &page);
+        let session = main.sessions.get_mut(&key).expect("automatically starts after the build");
+        let session_dir = session.session_dir.clone();
+        assert!(session.waiting_since.is_some());
+        let skipped_type = "Demo:Demo.ViewModels.ArchiveAddViewModel";
+        session.buf.push_str(&format!("{}\n", json!({ "type": "ok", "designContextType": skipped_type })));
+        host.open_editor(second, "axaml", "<Window Width=\"260\"/>", &[]);
+        main.poll_preview(&host.invocation(), &key, &project, second, &page);
+        assert_eq!(main.sessions[&key].session_dir, session_dir);
+        assert_eq!(main.sessions[&key].xaml_path, second);
+        assert_eq!(main.sessions[&key].design_fallbacks[&preview_path_key(first)], skipped_type);
+        assert!(!main.sessions[&key].design_fallbacks.contains_key(&preview_path_key(second)));
+        let session = main.sessions.get_mut(&key).unwrap();
+        assert!(session.child.poll(10_000).unwrap().stdout.contains("\"skipDesignContext\":null"));
+        session.buf.push_str("{\"type\":\"ok\",\"designContextType\":null}\n");
+        session.child.write("\n").unwrap();
+        host.open_editor(first, "axaml", "<Window Width=\"200\"/>", &[]);
+        main.poll_preview(&host.invocation(), &key, &project, first, &page);
+        let update = main.sessions[&key].child.poll(10_000).unwrap().stdout;
+        assert!(update.contains(&format!("\"skipDesignContext\":\"{skipped_type}\"")), "{update}");
+        assert_eq!(host.process_runs().len(), 1, "only evaluate project properties once");
+    }
+
+    #[test]
+    fn native_preview_routes_failures_only_to_the_invoking_axaml_editor() {
         use openidea_plugin::mock::MockHost;
         let host = MockHost::install();
         host.set_project_root(Some("/project"));
+        let path = "/project/Views/Example.axaml";
+        host.open_editor(path, "axaml", "<Window/>", &[]);
+        let invocation = host.invocation();
+        let key = project_key(&invocation.project().unwrap());
         let mut main = Main::default();
-        let inv = host.invocation();
-        main.handle_events(&[Event::EditorFocused(Some("/project/MainWindow.axaml".into()))], &inv);
-        assert!(host.web_tabs().contains_key(&(PREVIEW_TAB_ID.into(), PREVIEW_TAB_KEY.into())));
-
-        host.set_setting("preview.enabled", "false");
-        main.handle(
-            PREVIEW_TAB_ID,
-            ViewEvent::from_tab_message(PREVIEW_TAB_KEY, r#"{"op":"poll"}"#),
-            &inv,
-        )
-        .unwrap();
+        main.fail_preview(&key, path, json!({ "op": "failed", "stage": "xaml", "message": "test failure" }));
+        let hello = || ViewEvent::Message(r#"{"client":"axaml-editor","op":"hello"}"#.into());
+        main.handle(PREVIEW_EDITOR_ID, hello(), &invocation).unwrap();
         assert!(host.web_tabs().is_empty());
-        assert!(main.sessions.is_empty());
-        assert!(main.preview_disabled);
-
-        main.run_command("preview", &inv, None).unwrap();
-        main.run_command("restart-preview", &inv, None).unwrap();
-        assert_eq!(host.opened_settings(), vec![None, None]);
-        assert!(main.sessions.is_empty());
+        assert!(host.view_messages().iter().any(|(view, text)| {
+            let message: Value = serde_json::from_str(text).unwrap();
+            view == PREVIEW_EDITOR_ID && message["client"] == "axaml-editor" && message["op"] == "failed"
+        }));
+        host.open_editor("/project/Program.cs", "csharp", "", &[]);
+        let count = host.view_messages().len();
+        main.handle(PREVIEW_EDITOR_ID, hello(), &host.invocation()).unwrap();
+        assert_eq!(host.view_messages().len(), count);
+        assert!(host.process_runs().is_empty());
     }
 
     #[test]
     fn finds_symbols_in_decompiled_source() {
         use openidea_plugin::mock::MockHost;
         let _host = MockHost::install();
-        let dir = host::fs::plugin_dir().expect("plugin dir");
-        let path = join(&dir, "AvaloniaDecompiled-Test.DecompiledWidget.cs");
+        let path = decompiled_file_path("Test.DecompiledWidget").unwrap();
         let source = r#"using Avalonia.Controls;
 namespace Test
 {
@@ -4125,20 +4777,65 @@ namespace Test
 "#;
         host::fs::write_file(&path, source).unwrap();
 
-        let class_location = decompiled_location("Test.DecompiledWidget", "DecompiledWidget", None).expect("class");
+        let class_location =
+            decompiled_location("Test.DecompiledWidget", "DecompiledWidget", None).expect("class");
         assert_eq!(class_location.path, path);
         assert_eq!(class_location.range.start.line, 3);
         assert_eq!(class_location.range.start.character, 17);
 
-        let field_location = decompiled_location("Test.DecompiledWidget", "DecompiledWidget", Some("CountProperty")).expect("field");
+        let field_location = decompiled_location(
+            "Test.DecompiledWidget",
+            "DecompiledWidget",
+            Some("CountProperty"),
+        )
+        .expect("field");
         assert_eq!(field_location.range.start.line, 5);
 
-        let property_location = decompiled_location("Test.DecompiledWidget", "DecompiledWidget", Some("Count")).expect("property");
+        let property_location =
+            decompiled_location("Test.DecompiledWidget", "DecompiledWidget", Some("Count"))
+                .expect("property");
         assert_eq!(property_location.range.start.line, 7);
 
         // A missing member falls back to the type declaration instead of failing the jump.
-        let fallback = decompiled_location("Test.DecompiledWidget", "DecompiledWidget", Some("Missing")).expect("fallback");
+        let fallback =
+            decompiled_location("Test.DecompiledWidget", "DecompiledWidget", Some("Missing"))
+                .expect("fallback");
         assert_eq!(fallback.range.start.line, 3);
+    }
+
+    #[test]
+    fn decompiled_target_parses_tags_and_attribute_names() {
+        let text = "<StackPanel Spacing=\"0\">\n    <Button Content=\"Hi\" Grid.Row=\"1\" />\n</StackPanel>";
+        let word_at = |needle: &str, rel: usize| {
+            let offset = text.find(needle).expect("needle") + rel;
+            let (start, _end, word) = xaml_word_at(text, offset).expect("word");
+            decompiled_xaml_target(text, start, &word)
+        };
+
+        let (key, _) = word_at("StackPanel", 3).expect("tag");
+        assert_eq!(key, "T|StackPanel");
+
+        let (key, _) = word_at("Spacing", 3).expect("attribute");
+        assert_eq!(key, "M|StackPanel|Spacing");
+
+        let (key, _) = word_at("Button ", 2).expect("Button tag");
+        assert_eq!(key, "T|Button");
+
+        let (key, _) = word_at("Content", 2).expect("Content attribute");
+        assert_eq!(key, "M|Button|Content");
+
+        let (key, _) = word_at("Grid.Row", 6).expect("attached property");
+        assert_eq!(key, "M|Grid|Row");
+
+        // Caret on the owner of an attached property (`Grid` in `Grid.Row`)
+        // resolves the owner type; attribute values are never candidates.
+        let (key, _) = word_at("Grid.Row", 2).expect("attached property owner");
+        assert_eq!(key, "T|Grid");
+        assert!(word_at("\"Hi\"", 2).is_none());
+        // A closing tag (`</StackPanel>`) is not a decompilation target.
+        let close = text.rfind("StackPanel").expect("closing tag") + 3;
+        let (start, _end, word) = xaml_word_at(text, close).expect("word");
+        assert!(decompiled_xaml_target(text, start, &word).is_none());
     }
 
     #[test]

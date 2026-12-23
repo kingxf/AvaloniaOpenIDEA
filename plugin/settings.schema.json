@@ -3,8 +3,64 @@
     "preview.enabled": {
       "type": "boolean",
       "title": "Enable live preview",
-      "description": "Open the Avalonia Preview tab beside .axaml files, build and run the Avalonia designer previewer. Turn this off to close the preview tab completely (no preview area is shown on the right) and stop all previewer processes, builds and preview errors while keeping completion, diagnostics, navigation, new files and new projects. Turn it back on and focus an .axaml file to reopen the preview in the saved layout.",
+      "description": "Render the preview inside AXAML editors. When disabled, rendering and preview processes stop, but editor assistance keeps working. Use Editor Only in the editor header to hide the preview pane. Project settings can override this global switch.",
       "default": true
+    },
+    "preview.pollIntervalMs": {
+      "type": "integer",
+      "title": "Preview update polling (ms)",
+      "description": "How often the editor checks for a new preview frame. Lower values feel more responsive but increase plugin calls. OpenIDEA's separate 500 ms editor-provider hard timeout cannot be changed here.",
+      "default": 70,
+      "minimum": 50,
+      "maximum": 1000
+    },
+    "preview.backgroundPollIntervalMs": {
+      "type": "integer",
+      "title": "Idle preview polling (ms)",
+      "description": "Polling interval while waiting for a build, after an error, or while live preview is disabled.",
+      "default": 750,
+      "minimum": 250,
+      "maximum": 5000
+    },
+    "preview.xamlDebounceMs": {
+      "type": "integer",
+      "title": "XAML update debounce (ms)",
+      "description": "Wait this long after an AXAML edit before sending it to the running designer. Lower values update sooner but send more render requests.",
+      "default": 180,
+      "minimum": 50,
+      "maximum": 1000
+    },
+    "preview.outputCheckIntervalMs": {
+      "type": "integer",
+      "title": "Build output check interval (ms)",
+      "description": "How often a live preview checks whether the IDE has replaced its compiled output. Lower values detect builds sooner but check files more often.",
+      "default": 700,
+      "minimum": 100,
+      "maximum": 5000
+    },
+    "preview.idleTimeoutSeconds": {
+      "type": "integer",
+      "title": "Idle preview timeout (seconds)",
+      "description": "Stop an unused preview process after this many seconds to save memory. Opening an AXAML editor starts it again from existing output.",
+      "default": 5,
+      "minimum": 1,
+      "maximum": 120
+    },
+    "preview.renderTimeoutSeconds": {
+      "type": "integer",
+      "title": "Render timeout (seconds)",
+      "description": "Pause a render if the Avalonia designer does not report a result within this time. This is separate from OpenIDEA's fixed 500 ms editor-provider timeout.",
+      "default": 30,
+      "minimum": 5,
+      "maximum": 180
+    },
+    "editor.scanFileLimit": {
+      "type": "integer",
+      "title": "ViewModel scan file limit",
+      "description": "Maximum number of C# files inspected to provide CommunityToolkit.MVVM suggestions. Lower this in very large projects to reduce work during editor requests; a lower value can miss ViewModels outside the scan.",
+      "default": 300,
+      "minimum": 50,
+      "maximum": 2000
     }
   }
 }

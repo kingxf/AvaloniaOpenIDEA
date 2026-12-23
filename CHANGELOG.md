@@ -6,6 +6,16 @@ All notable changes to **Avalonia UI for OpenIDEA** (`kingxf.avalonia`).
 
 ---
 
+## v0.1.26 — Decompiled C# navigation / 反编译 C# 多层跳转
+
+- Go to Definition now remains active inside generated decompiled C# files. Types, inherited members, constructors and object references can continue resolving through additional decompiled source files until no target can be found.
+- 反编译 C# 文件现在继续支持 Go to Definition。类、继承成员、构造函数和对象引用可以继续跳转到下一层反编译源码，直到没有可解析目标。
+
+## v0.1.25 — Preview fix / 预览修复
+
+- Recover from the XamlX constructor stack-underflow error using a preview-only copy, including aliased `x:Class` and custom root controls with a constructible base. The status bar identifies a fallback; other errors still pause until manual Retry.
+- 修复 XamlX 构造函数栈下溢导致的预览失败，支持别名形式的 `x:Class`，以及有可构造基类的自定义根控件。回退成功时在状态栏标注；其他错误仍暂停，等待手动重试。
+
 ## v0.1.24 — 2026-12-23
 
 [English](#english--whats-new-in-0124) · [简体中文](#简体中文--0124-更新内容与新功能)
@@ -35,7 +45,7 @@ All notable changes to **Avalonia UI for OpenIDEA** (`kingxf.avalonia`).
   - `preview.renderTimeoutSeconds` (default 30, 5–180)
   - `editor.scanFileLimit` (default 300, 50–2000)
 - **Go to Definition with API documentation** — decompiled C# files are now named `AvaloniaDecompiled-docs-<Type>.cs` and include XML documentation comments when the library ships them. Older undocumented cache files are discarded and regenerated automatically. The decompiler helper also reads `obj/project.assets.json` and NuGet package folders, so Avalonia types can resolve after `restore` even without a build output (build output is still preferred). Background decompilation now runs in a host task, exposes failures as notifications, and writes a diagnostic trace to `decompile-trace.log` in the plugin data directory.
-- **Optional global layout memory** — `host-patches/openidea-v0.1.62-avalonia-layout.patch` is an optional patch for an OpenIDEA v0.1.62 source checkout that remembers the last Editor Only / Split / Preview Only choice globally for `kingxf.avalonia/preview`. See `host-patches/README.md`.
+- **Global layout memory (upstream)** — the temporary `host-patches/` patch has been retired: OpenIDEA merged the generic implementation in [PR #12444](https://github.com/l0ng-ai/openidea/pull/12444) (issue [#12414](https://github.com/l0ng-ai/openidea/issues/12414)). Builds with that change remember the last Editor Only / Split / Preview Only choice per plugin/editor and use it as the default layout for newly opened files; explicit per-tab choices stay in effect.
 - **Scaffolding polish** — **Avalonia: New Project…** now offers a template picker (`avalonia.mvvm`, `avalonia.app`, `avalonia.xplat`), prompts for the project name, installs `Avalonia.Templates` when missing, and passes `-f net10.0` on .NET 10 SDKs. `scripts/export-axaml-schema.ps1` regenerates the embedded AXAML control schema from an Avalonia build output.
 
 #### Changes and fixes
@@ -50,7 +60,7 @@ All notable changes to **Avalonia UI for OpenIDEA** (`kingxf.avalonia`).
 
 #### Upgrade notes
 
-- **Preview moved back to the native split pane.** Layout choice (Editor Only / Split / Preview Only) is stored per editor tab by OpenIDEA; for the old global memory behavior apply the optional `host-patches/openidea-v0.1.62-avalonia-layout.patch` to your OpenIDEA source build.
+- **Preview moved back to the native split pane.** Layout choice (Editor Only / Split / Preview Only) is stored per editor tab by OpenIDEA 0.1.62; releases that include upstream [PR #12444](https://github.com/l0ng-ai/openidea/pull/12444) remember it per plugin/editor for new tabs (the temporary `host-patches/` patch has been removed).
 - **Permissions** are unchanged from 0.1.8–0.1.10 (`project.read`, `project.write`, `editor.read`, `process:dotnet`, `events`); upgrading keeps your existing grant.
 - **Requirements** are unchanged: OpenIDEA `0.1.62` (plugin API `^1.24`), .NET SDK 10.0+, Windows 10 (22H2)/11, Linux or macOS, and a trusted, restored Avalonia project.
 - Go to Definition now needs a `restore` (or built output) rather than a successful build; the first Ctrl+Click on a type may take a moment while its decompiled file is generated, then opens instantly from cache.
@@ -82,7 +92,7 @@ All notable changes to **Avalonia UI for OpenIDEA** (`kingxf.avalonia`).
   - `preview.renderTimeoutSeconds`（默认 30，范围 5–180）
   - `editor.scanFileLimit`（默认 300，范围 50–2000）
 - **带 API 文档注释的跳转到定义** — 反编译文件改名 `AvaloniaDecompiled-docs-<类型>.cs`，库带有 XML 文档时反编译结果会保留文档注释；旧版无注释的缓存会被自动丢弃并重新生成。反编译辅助程序还会读取 `obj/project.assets.json` 与 NuGet 包目录，项目只要 `restore` 过（即使尚未构建出产物）也能解析 Avalonia 类型（仍优先使用构建输出）。后台反编译在宿主任务中执行，失败会弹出通知，并在插件数据目录的 `decompile-trace.log` 记录诊断轨迹。
-- **可选的全局布局记忆补丁** — `host-patches/openidea-v0.1.62-avalonia-layout.patch` 是可选的 OpenIDEA v0.1.62 源码补丁，让 `kingxf.avalonia/preview` 的 Editor Only / Split / Preview Only 选择全局记忆，作为新标签页的默认布局。用法见 `host-patches/README.md`。
+- **全局布局记忆（上游已支持）** — 临时 `host-patches/` 补丁已移除：OpenIDEA 已在 [PR #12444](https://github.com/l0ng-ai/openidea/pull/12444) 合并通用实现（issue [#12414](https://github.com/l0ng-ai/openidea/issues/12414)）。包含该改动的版本会按插件/编辑器记住最近一次 Editor Only / Split / Preview Only 选择，并作为新打开文件的默认布局；单个标签页的显式选择仍优先。
 - **脚手架完善** — **Avalonia: 新建项目…** 支持模板选择（`avalonia.mvvm`、`avalonia.app`、`avalonia.xplat`）、提示项目名、缺少 `Avalonia.Templates` 时自动安装，并在 .NET 10 SDK 下传入 `-f net10.0`。新增 `scripts/export-axaml-schema.ps1`，可从 Avalonia 构建输出重新导出内嵌的控件诊断 schema。
 
 #### 变更与修复
@@ -97,7 +107,7 @@ All notable changes to **Avalonia UI for OpenIDEA** (`kingxf.avalonia`).
 
 #### 升级提示
 
-- **预览回到原生分栏**：布局选择（仅编辑器 / 分栏 / 仅预览）由 OpenIDEA 按编辑器标签页保存；如需原先的全局记忆行为，请对自行构建的 OpenIDEA 源码应用可选补丁 `host-patches/openidea-v0.1.62-avalonia-layout.patch`。
+- **预览回到原生分栏**：布局选择（仅编辑器 / 分栏 / 仅预览）在 OpenIDEA 0.1.62 中按编辑器标签页保存；包含上游 [PR #12444](https://github.com/l0ng-ai/openidea/pull/12444) 的版本会按插件/编辑器记住选择并用于新标签页（临时 `host-patches/` 补丁已移除）。
 - **权限**与 0.1.8–0.1.10 相同（`project.read`、`project.write`、`editor.read`、`process:dotnet`、`events`），升级后会沿用已有授权。
 - **环境要求**不变：OpenIDEA `0.1.62`（插件 API `^1.24`）、.NET SDK 10.0+、Windows 10（22H2）/11、Linux 或 macOS，以及处于可信状态且已还原依赖的 Avalonia 项目。
 - 跳转到定义现在只需执行过 `restore`（或已有构建输出）即可使用；首次 Ctrl+点击某个类型时可能出现短暂等待（后台生成反编译文件），之后直接命中缓存立即打开。

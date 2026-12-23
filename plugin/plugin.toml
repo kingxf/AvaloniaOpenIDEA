@@ -1,6 +1,6 @@
 id = "kingxf.avalonia"
 name = "Avalonia UI"
-version = "0.1.24"
+version = "0.1.25"
 description = """
 Develop Avalonia applications inside OpenIDEA: create projects from the official Avalonia templates, add Avalonia files from the New menu (User Control and Window create both `.axaml` and `.axaml.cs`), preview any `.axaml` file live beside your code, get inline AXAML checks and attribute-value completion, and lightweight CommunityToolkit.MVVM completion and validation while you type.
 

@@ -16,7 +16,7 @@ An [OpenIDEA](https://openidea.sh) plugin for [Avalonia](https://avaloniaui.net)
 - **AXAML attribute-value completion** — enums and booleans inside quotes, case-insensitive.
 - **Simplified Chinese UI** and **performance/resource settings** (polling, debounce, output checks, idle cleanup, render timeout, ViewModel scan limit).
 - **Go to Definition with API docs** — decompiled files include XML documentation; NuGet `project.assets.json` fallback works after restore even without a build.
-- **Optional host patch** for globally remembered layout (`host-patches/`).
+- **Layout memory** — OpenIDEA remembers the last **Editor Only / Editor and Preview / Preview Only** choice per plugin/editor for newly opened files (upstream [issue #12414](https://github.com/l0ng-ai/openidea/issues/12414), merged in [PR #12444](https://github.com/l0ng-ai/openidea/pull/12444)); explicit per-tab choices still win.
 
 See [CHANGELOG.md](CHANGELOG.md) for the complete bilingual list of new features, changes and upgrade notes.
 
@@ -62,7 +62,7 @@ Design notes:
 - The OpenIDEA Wasm sandbox has **no raw TCP sockets**, so the .NET bridge owns the TCP listener and speaks BSON; the plugin only exchanges JSON lines over stdin/stdout with it.
 - The previewer is resolved from the project itself via the MSBuild property `AvaloniaPreviewerNetCoreToolPath`, so it always matches the Avalonia version of the project — nothing extra to ship.
 - The web page polls the plugin (`poll` every ~70 ms while visible) over the custom-editor view-message API. Each request and response carries a per-page client ID so multiple open AXAML tabs receive only their own render updates; hidden panes stop polling and release their previewer after the idle timeout.
-- The preview is a document-bound `[[contributes.customEditors]]` split pane for `*.axaml`. OpenIDEA supplies the native **Editor Only / Editor and Preview / Preview Only** controls in the AXAML editor header and stores that choice per editor tab; see [host-patches/README.md](host-patches/README.md) for an optional host patch that makes the choice global for `kingxf.avalonia/preview`. Switching AXAML files reuses one previewer host and renders the new page without rebuilding.
+- The preview is a document-bound `[[contributes.customEditors]]` split pane for `*.axaml`. OpenIDEA supplies the native **Editor Only / Editor and Preview / Preview Only** controls in the AXAML editor header and, on releases with upstream [PR #12444](https://github.com/l0ng-ai/openidea/pull/12444), remembers the last choice per plugin/editor as the default for new tabs; explicit per-tab choices stay in effect (older 0.1.62 builds store the choice per tab). Switching AXAML files reuses one previewer host and renders the new page without rebuilding.
 - Rendering is windowless: HostApp sends frame buffers back; no window is shown and no visible desktop is required.
 
 ## Features
@@ -70,8 +70,9 @@ Design notes:
 - **Native, document-bound preview** — the `.axaml` tab uses the IDE's built-in three-state editor switch. Other file tabs keep their own state and never replace or retarget an unrelated preview tab.
 - **Current file label** — the preview toolbar shows the basename of the `.axaml` being previewed; hover it for the full path.
 - **XAML error reporting** — parse/type errors appear in the preview pane and pause updates. Fix the problem and click **Retry** to render again; crashed preview hosts are not relaunched repeatedly in the background.
+- **Chained decompiled navigation** — generated decompiled C# files keep the Go to Definition provider active, so clicking a referenced type or member opens the next decompiled source and can continue through multiple layers.
 - **Inline AXAML checks** — unsaved edits get error underlines for XML syntax (`AVXAML100`), unknown properties/events on about 40 common Avalonia controls (`AVXAML101`), and invalid enum, boolean, numeric and attached-property literals (`AVXAML102`). Toolkit command bindings are checked too (`AVXAML001`/`AVXAML002`, e.g. `Command="{Binding Save}"` should be `SaveCommand`). These checks work with preview disabled, need no build, and their messages follow the interface language. Project-specific control and binding validation still comes from `axsg-lsp` and the project compiler.
-- **Design-time fallbacks** — `Design.DataContext` whose type has no public parameterless constructor is omitted from the preview copy only (source untouched) and reported in the status bar. Views with DI constructors that hit Avalonia's `Stack underflow … newobj` IL-verification error can render after **Retry** using a design-safe copy without `x:Class` and event-handler attributes.
+- **Design-time fallbacks** — `Design.DataContext` whose type has no public parameterless constructor is omitted from the preview copy only (source untouched) and reported in the status bar. When the designer encounters the `Stack underflow … newobj` error, the bridge can render a design-only copy without running the view's code-behind.
 - **Interface language** — plugin settings, preview controls, placeholders and AXAML diagnostics follow the OpenIDEA language (Simplified Chinese or English). Exception details from the Avalonia designer are preserved as reported.
 - **AXAML-only preview** — switching away from an AXAML editor stops its preview session and idle previewers are reclaimed after a timeout; C# and other file tabs show no Avalonia pane. Up to four recent project sessions are kept.
 - **Class library previews** — if the AXAML belongs to a class library, open a workspace with a single Avalonia desktop executable that directly references the library. The plugin starts the executable in design mode and renders the library's AXAML; missing or multiple candidates produce a clear message.
@@ -91,7 +92,7 @@ Design notes:
 - **AXAML attribute values** — use Basic Completion (usually `Ctrl+Space`) inside an attribute value to choose from common enums and booleans (`HorizontalAlignment`, `VerticalAlignment`, `Orientation`, `DockPanel.Dock`, `FlowDirection`, `ScrollBarVisibility`, `TextAlignment`, `TextWrapping`, `Stretch`, `StretchDirection`, `WindowState`, attached properties, `x:CompileBindings` and common boolean flags). Type `cen` to filter to `Center`; matching is case-insensitive and replaces the whole value without touching quotes. The built-in list works without building the project; bindings, markup extensions, comments and text content are ignored. OpenIDEA 0.1.62 does not open completion automatically on AXAML quotes.
 - **Decompiled API documentation** — decompiled C# files are named `AvaloniaDecompiled-docs-<Type>.cs` and include XML documentation comments when the library ships them. Old generated files without documentation are discarded and regenerated automatically on the next jump; failures are logged to `decompile-trace.log` in the plugin data directory and surfaced as notifications.
 - **Ctrl+click navigation in `.axaml`** — Go to Definition on a binding member (generated or handwritten ViewModel properties/commands), an event handler, `x:Class`/`x:DataType` types, or a `StaticResource`/`x:Name` reference jumps to its C# declaration. Avalonia control tags and attributes (`Button`, `Command`, `Click`, `Grid.Row`,…) are **decompiled to real C# source** with ILSpy's `ICSharpCode.Decompiler`, exactly like Rider's decompiled navigation. The click parses the tag/attribute first and queues the background decompilation before any slower local lookups; the helper resolves the type/member from the project's built assemblies or, after a NuGet `restore`, from `obj/project.assets.json` package folders; the declaring type is decompiled and opened at the member, then cached in the plugin directory so later clicks jump there instantly. No plugin-generated metadata stub is produced.
-- **Optional global layout memory** — `host-patches/openidea-v0.1.62-avalonia-layout.patch` stores the last Editor Only / Split / Preview Only choice globally for `kingxf.avalonia/preview` on an OpenIDEA v0.1.62 source build; without the patch the choice is per editor tab. See [host-patches/README.md](host-patches/README.md).
+- **Global layout memory (upstream)** — on OpenIDEA builds that include [PR #12444](https://github.com/l0ng-ai/openidea/pull/12444), the last **Editor Only / Editor and Preview / Preview Only** choice for `kingxf.avalonia/preview` is remembered per plugin/editor and used for newly opened `.axaml` files; a tab with its own explicit choice keeps it, and the declared `layout = "split"` applies until a choice is made. The earlier optional `host-patches/` patch has been retired. On older 0.1.62 builds the layout remains per tab.
 - **Schema tooling** — `scripts/export-axaml-schema.ps1` regenerates `plugin/src/axaml-schema.json` from an Avalonia build output directory (the schema powers inline diagnostics).
 - Follows the IDE light/dark theme via the `--openidea-*` CSS variables.
 
@@ -107,7 +108,7 @@ Design notes:
 
 ### Option A — install a packaged `.oiplugin`
 
-Build the package (see [Build from source](#build-from-source)), then in OpenIDEA open **Settings › Plugins › gear menu › Install Plugin from Package File…** and pick `dist/kingxf.avalonia-0.1.24.oiplugin` (unsigned packages install with a confirmation prompt).
+Build the package (see [Build from source](#build-from-source)), then in OpenIDEA open **Settings › Plugins › gear menu › Install Plugin from Package File…** and pick `dist/kingxf.avalonia-0.1.25.oiplugin` (unsigned packages install with a confirmation prompt).
 
 ### Option B — link the source folder (development)
 
@@ -137,18 +138,7 @@ OpenIDEA asks for these capabilities once, when you install the package or allow
 1. Open an Avalonia project folder in OpenIDEA (make sure `dotnet restore` succeeds, or build once).
 2. Open any `.axaml` file — the preview appears beside the code automatically.
 3. Preview starts from existing Debug output. If output is missing, a **Waiting for build output** placeholder appears and preview starts automatically after you build the startup project. Editing the open AXAML sends the unsaved text to the running previewer without compiling the project; replacing build output restarts the preview with the new build.
-4. Use **Editor Only / Editor and Preview / Preview Only** in the AXAML editor header. The choice is stored per editor tab; switching AXAML files reuses one previewer host and renders the other page without closing the pane.
-
-### Remember the layout globally (optional host patch)
-
-Stock OpenIDEA 0.1.62 stores the native three-state layout per editor tab, so **Editor Only** on one `.axaml` file does not change the default for new tabs. For global memory, apply the optional patch to an OpenIDEA v0.1.62 source checkout — see [host-patches/README.md](host-patches/README.md):
-
-```bash
-git apply --check host-patches/openidea-v0.1.62-avalonia-layout.patch
-git apply host-patches/openidea-v0.1.62-avalonia-layout.patch
-```
-
-The patch only changes the default for `kingxf.avalonia/preview`; explicit per-tab choices still take precedence, and other custom editors are unaffected.
+4. Use **Editor Only / Editor and Preview / Preview Only** in the AXAML editor header. Switching AXAML files reuses one previewer host and renders the other page without closing the pane. On OpenIDEA builds with upstream [PR #12444](https://github.com/l0ng-ai/openidea/pull/12444) the last layout you choose for `kingxf.avalonia/preview` is remembered per plugin/editor and used for newly opened files (explicit per-tab choices still win); on older 0.1.62 builds the choice is stored per editor tab.
 
 ### Get MVVM completion and inline checks
 
@@ -175,7 +165,7 @@ The provider is intentionally text-based and cached so it stays inside OpenIDEA'
 - **No preview at all / "plugin is waiting for your permission"**: after linking or installing, open **Settings › Plugins › Avalonia UI › Review Permissions…** and click **Allow**, then reload the window. Until the capabilities are granted, plugin code (including the preview) does not run.
 - **"No .csproj file contains …"**: open the folder that contains the Avalonia `.csproj` as the project root, not a parent solution folder that does not index it.
 - **"does not look like an Avalonia project"**: reference the `Avalonia` NuGet package and restore the project; the previewer path comes from an MSBuild property of that package.
-- **"Error during IL verification: Stack underflow at 0000: newobj"**: the `x:Class` type of that view has no parameterless constructor (typical for DI-created views), which Avalonia's runtime XAML compiler needs. After the error appears, click **Retry**: the bridge then retries with a design-safe copy of the XAML (without `x:Class` and event-handler attributes), so the page still renders; code-behind handlers are not executed in that fallback. You can also add a design-time parameterless constructor to the view yourself.
+- **"Error during IL verification: Stack underflow at 0000: newobj"**: this can occur when the designer tries to instantiate a view with only a dependency-injected constructor. The bridge can try one design-only render for this specific error: it drops `x:Class` regardless of prefix, and can substitute a constructible base for a custom root. The status bar reports the fallback; code-behind does not run and source files are unchanged. If the markup still cannot render, the error is shown and further attempts require **Retry**.
 - **"Live · Design.DataContext skipped…"**: the design-time data context has no public parameterless constructor; the preview omits that element from the preview copy only. Source and runtime `DataContext` are unchanged; provide a design-time ViewModel with a parameterless constructor if you want sample data visible.
 - **`.axaml` completion / navigation still misses some items**: controls, properties and other XAML metadata come from the external `axsg-lsp` language server; the plugin installs it automatically at startup when `dotnet` is available. If installation failed, run `dotnet tool install --global XamlToCSharpGenerator.LanguageServer.Tool --prerelease` manually, restart OpenIDEA, and make sure the project is trusted and restored. Bindings to ViewModel members (including `[ObservableProperty]`/`[RelayCommand]` output), event handlers, `x:Class`/`x:DataType` types and `StaticResource`/`x:Name` references are resolved by this plugin directly. Control tags and attributes are resolved and decompiled into `AvaloniaDecompiled-docs-*.cs` files under the plugin's private data directory (cached in `decompile-index.json`), using the built assemblies or the NuGet packages listed in `obj/project.assets.json` after a restore; the first click on a type may take a moment while the decompiler prepares it, and subsequent clicks are immediate. The plugin also sets `[editor.completion] matchCase = false` in the project's `.openidea/settings.toml` so completion from every source ignores case; if you prefer case-sensitive completion, set it back to `true` in Settings. `decompile-trace.log` in that data directory records the decompiler steps if a jump fails.
 
@@ -219,7 +209,7 @@ openidea-plugin build          # cargo build --release --target wasm32-wasip2 + 
 # or: cargo build --release --target wasm32-wasip2
 
 # 3. Pack an installable package (unsigned)
-openidea-plugin pack --out ../dist/kingxf.avalonia-0.1.24.oiplugin
+openidea-plugin pack --out ../dist/kingxf.avalonia-0.1.25.oiplugin
 ```
 
 To cut a release with an automatically incremented patch version, run from the repository root:
@@ -281,7 +271,6 @@ AvaloniaOpenIDEA/
 ├─ scripts/release.sh          # bump patch version + test + build + pack
 ├─ scripts/export-axaml-schema.ps1 # regenerate plugin/src/axaml-schema.json from an Avalonia output folder
 ├─ tools/AvaloniaDecompiler/   # ICSharpCode.Decompiler helper for Go to Decompiled Source
-├─ host-patches/               # optional OpenIDEA v0.1.62 patch for global preview layout memory
 ├─ CHANGELOG.md                # bilingual release notes
 ├─ README.md                   # English
 └─ README.zh-CN.md             # 简体中文
@@ -294,7 +283,7 @@ AvaloniaOpenIDEA/
 - **Tested with Avalonia 12.2.2.** The bridge references `Avalonia.Remote.Protocol 12.2.2`. Avalonia 11.x uses a very similar protocol but has not been verified; if the handshake fails on an older version, change the `Avalonia.Remote.Protocol` version in `bridge/AvaloniaPreviewBridge.csproj` to match the project and rebuild the bridge.
 - The preview viewport is chosen by HostApp from the XAML (`d:DesignWidth` / `d:DesignHeight`, default 800×450). Dragging to resize is not supported; only Fit / 100% zoom.
 - When the design-safe fallback is used (views with DI constructors), code-behind constructors and event handlers are not executed; bindings still work, but events do not fire in the preview.
-- Stock OpenIDEA stores layout per tab, so selecting Editor Only does not change the default for new AXAML tabs. See `host-patches/README.md` for the optional native host patch.
+- Layout is remembered globally per plugin/editor on OpenIDEA builds that include upstream [PR #12444](https://github.com/l0ng-ai/openidea/pull/12444) (issue [#12414](https://github.com/l0ng-ai/openidea/issues/12414)); on older 0.1.62 builds the native layout is stored per tab, so selecting Editor Only does not change the default for new AXAML tabs.
 - Preview automatically skips a matching `Design.DataContext` whose type lacks a public parameterless constructor. This only affects sample data; source files and runtime data contexts are unchanged.
 - Inline AXAML diagnostics use an embedded schema of about 40 common Avalonia controls; custom controls, custom attached properties and project types are covered by `axsg-lsp` and the compiler, not by the built-in checks.
 - Unsaved AXAML edits are sent directly to the running designer. Changes to C#, compiled resources, or NuGet references still require updated binaries. The preview detects changes to the active Debug build output.

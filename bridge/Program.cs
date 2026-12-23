@@ -51,7 +51,6 @@ internal static class Program
     private static bool _designerReady;
     private static bool _hasDocument;
     private static bool _frameReady;
-    private static bool _allowDesignFallback;
     private static bool _designSafe;
     private static string? _skippedDesignContextType;
     private static double _viewportWidth = -1;
@@ -65,12 +64,8 @@ internal static class Program
     //   "Error during IL verification: Stack underflow at 0000: newobj".
     // A design preview does not need the code-behind type, so on that specific
     // failure we retry with a copy that omits x:Class and event handlers.
-    private static readonly Regex XClassAttribute = new(
-        @"\s+x:Class\s*=\s*(?:""[^""]*""|'[^']*')",
-        RegexOptions.Compiled);
-
     private static readonly Regex EventHandlerAttribute = new(
-        @"\s+(?:Loaded|Unloaded|Initialized|AttachedToVisualTree|DetachedFromVisualTree|" +
+        @"^(?:Loaded|Unloaded|Initialized|AttachedToVisualTree|DetachedFromVisualTree|" +
         @"Click|DoubleClick|Tapped|DoubleTapped|RightTapped|Holding|" +
         @"PointerPressed|PointerReleased|PointerMoved|PointerEntered|PointerExited|" +
         @"PointerWheelChanged|PointerCaptureLost|KeyDown|KeyUp|TextInput|" +
@@ -79,27 +74,43 @@ internal static class Program
         @"Activated|Deactivated|Resized|WindowStateChanged|PropertyChanged|" +
         @"DataContextChanged|SizeChanged|LayoutUpdated|ScrollChanged|" +
         @"Drop|DragEnter|DragLeave|DragOver|DragDrop|" +
-        @"GotMouseCapture|LostMouseCapture|MouseEnter|MouseLeave|MouseMove|MouseDown|MouseUp)" +
-        @"\s*=\s*(?:""[^""]*""|'[^']*')",
+        @"GotMouseCapture|LostMouseCapture|MouseEnter|MouseLeave|MouseMove|MouseDown|MouseUp)$",
         RegexOptions.Compiled);
 
     private static readonly Regex MissingPublicConstructor = new(
         @"Unable to find public constructor for type\s+(?<type>[^\s(]+)\s*\(\s*\)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    /// <summary>
-    /// Returns a XAML document that can be rendered without the code-behind type.
-    /// The editor sometimes includes a UTF-8 BOM in the document text; XamlX's
-    /// XML parser rejects a leading U+FEFF in a .NET string.
-    /// </summary>
-    private static string ToDesignSafeXaml(string xaml)
+    private static bool TryCreateDesignSafeXaml(string xaml, out string result)
     {
-        var classes = XClassAttribute.Matches(xaml).Count;
-        var events = EventHandlerAttribute.Matches(xaml).Count;
-        var result = XClassAttribute.Replace(xaml.TrimStart('\uFEFF'), "");
-        result = EventHandlerAttribute.Replace(result, "");
-        Log($"design-safe preview: removed x:Class ({classes}) and event handler ({events}) attributes");
-        return result;
+        result = xaml;
+        XDocument document;
+        try { document = XDocument.Parse(xaml, LoadOptions.PreserveWhitespace); }
+        catch (XmlException) { return false; }
+        if (document.Root is not { } root) return false;
+
+        var classAttribute = root.Attribute(XName.Get("Class", "http://schemas.microsoft.com/winfx/2006/xaml"));
+        var baseName = PreviewRootType.FindConstructibleBase(root.Name, _xamlAssembly);
+        if (classAttribute is null && baseName is null) return false;
+        classAttribute?.Remove();
+        if (baseName is not null)
+        {
+            var propertyOwner = root.Name;
+            var prefix = "previewBase";
+            while (root.GetNamespaceOfPrefix(prefix) is not null) prefix += "_";
+            root.SetAttributeValue(XNamespace.Xmlns + prefix, baseName.NamespaceName);
+            foreach (var child in root.Elements().Where(child => child.Name.Namespace == propertyOwner.Namespace &&
+                child.Name.LocalName.StartsWith(propertyOwner.LocalName + ".", StringComparison.Ordinal)))
+                child.Name = baseName.Namespace + (baseName.LocalName + child.Name.LocalName[propertyOwner.LocalName.Length..]);
+            root.Name = baseName;
+        }
+        foreach (var handler in root.DescendantsAndSelf().Attributes().Where(attribute =>
+            attribute.Name.Namespace == XNamespace.None && EventHandlerAttribute.IsMatch(attribute.Name.LocalName) &&
+            !attribute.Value.TrimStart().StartsWith('{')).ToArray())
+            handler.Remove();
+        result = document.ToString(SaveOptions.DisableFormatting);
+        Log("design-safe preview: using the markup without its code-behind constructor and event handlers");
+        return true;
     }
 
     private static bool IsConstructorUnderflow(string? error) =>
@@ -259,7 +270,6 @@ internal static class Program
                                 {
                                     _currentXaml = xaml.TrimStart('\uFEFF');
                                     _hasDocument = true;
-                                    _allowDesignFallback = doc.RootElement.TryGetProperty("retryDesign", out var retry) && retry.ValueKind == JsonValueKind.True;
                                     _designSafe = false;
                                     _skippedDesignContextType = null;
                                     if (doc.RootElement.TryGetProperty("skipDesignContext", out var skip) && skip.ValueKind == JsonValueKind.String &&
@@ -513,10 +523,10 @@ internal static class Program
                         SendUpdate();
                         break;
                     }
-                    if (_allowDesignFallback && !_designSafe && IsConstructorUnderflow(result.Error))
+                    if (!_designSafe && IsConstructorUnderflow(result.Error) && TryCreateDesignSafeXaml(_currentXaml, out var designSafeXaml))
                     {
                         _designSafe = true;
-                        _currentXaml = ToDesignSafeXaml(_currentXaml);
+                        _currentXaml = designSafeXaml;
                         SendUpdate();
                         break;
                     }
@@ -536,7 +546,7 @@ internal static class Program
                 else
                 {
                     _frameReady = true;
-                    Emit(new { type = "ok", designContextType = _skippedDesignContextType });
+                    Emit(new { type = "ok", designContextType = _skippedDesignContextType, designSafe = _designSafe });
                     ScheduleRepaint(_loadSerial);
                 }
                 break;

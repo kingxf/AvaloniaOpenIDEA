@@ -227,8 +227,13 @@
     spinner.className = "spinner" + (kind === "busy" ? " on" : "");
   }
 
-  function setLiveStatus(skipped) {
-    if (skipped) setStatus(tr("Live · Design.DataContext skipped: no public parameterless constructor", "实时 · 已跳过缺少公开无参构造函数的 Design.DataContext"), "warning");
+  function setLiveStatus(msg) {
+    var label = msg.cached ? tr("Showing last preview", "显示上次预览") : tr("Live", "实时");
+    var warnings = [];
+    if (msg.designSafe) warnings.push(tr("design-only preview: code-behind not run", "仅预览：未执行后台代码"));
+    if (msg.designContextSkipped) warnings.push(tr("Design.DataContext skipped: no public parameterless constructor", "已跳过缺少公开无参构造函数的 Design.DataContext"));
+    if (warnings.length) setStatus(label + " · " + warnings.join(" · "), "warning");
+    else if (msg.cached) setStatus(label, "");
     else if (hasFrame) setStatus(tr("Live", "实时") + " · " + frameW + "×" + frameH + tr(" · click to interact", " · 点击交互"), "ok");
     else setStatus(tr("Rendered", "已渲染"), "ok");
   }
@@ -660,15 +665,14 @@
         updateToolbar();
         showFrame(msg.data, msg.width, msg.height);
         hideError();
-        if (msg.cached) setStatus(tr("Showing last preview", "显示上次预览"), "");
-        else setLiveStatus(msg.designContextSkipped);
+        setLiveStatus(msg);
         break;
       case "ok":
         setDisabled(false);
         previewFailed = false;
         updateToolbar();
         hideError();
-        setLiveStatus(msg.designContextSkipped);
+        setLiveStatus(msg);
         break;
       case "status":
         setStatus(chinese && msg.zh ? msg.zh : msg.text, /start|build|restart|install|switch|render/i.test(msg.text) ? "busy" : "");

@@ -207,6 +207,7 @@ struct Frame {
 struct CachedPreviewFrame {
     frame: Frame,
     design_context_skipped: bool,
+    design_safe: bool,
 }
 
 struct Session {
@@ -228,6 +229,7 @@ struct Session {
     output_check: Instant,
     output_change: Option<[FileStat; 4]>,
     design_context_skipped: bool,
+    design_safe: bool,
     design_fallbacks: HashMap<String, String>,
     last_poll: Instant,
     /// Monotonic counter used to keep the most recently used sessions when
@@ -246,17 +248,16 @@ impl Drop for Session {
 struct WindowState {
     active_xaml: Option<String>,
     preview_failures: HashMap<String, Value>,
-    design_retries: HashSet<String>,
     frames: Vec<(String, CachedPreviewFrame)>,
 }
 
 impl WindowState {
-    fn remember_frame(&mut self, path: &str, frame: Frame, design_context_skipped: bool) {
+    fn remember_frame(&mut self, path: &str, frame: Frame, design_context_skipped: bool, design_safe: bool) {
         let key = preview_path_key(path);
         self.frames.retain(|(path, _)| path != &key);
         if frame.data.len() > 2 * 1024 * 1024 { return; }
         if self.frames.len() == 4 { self.frames.remove(0); }
-        self.frames.push((key, CachedPreviewFrame { frame, design_context_skipped }));
+        self.frames.push((key, CachedPreviewFrame { frame, design_context_skipped, design_safe }));
     }
 }
 
@@ -1604,6 +1605,18 @@ fn decompiled_location(
     })
 }
 
+fn generated_decompiled_type(path: &str) -> Option<String> {
+    let name = base_name(path);
+    name.strip_prefix(DOCUMENTED_SOURCE_PREFIX)
+        .and_then(|name| name.strip_suffix(".cs"))
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+fn csharp_word_at(text: &str, offset: usize) -> Option<(usize, usize, String)> {
+    xaml_word_at(text, offset)
+}
+
 /// Parses the XAML tag name or attribute name under the caret and returns the
 /// decompilation key (`T|<Type>` or `M|<Owner>|<Member>`) and request kind.
 /// Only tag names and attribute names (`Spacing` in `Spacing="0"`) qualify;
@@ -1859,8 +1872,8 @@ fn preview_startup_project(project: &Project, library: &str) -> Result<String, E
     }))
 }
 
-fn send_update(session: &mut Session, text: &str, rel: &str, retry_design: bool, skip_design_context: Option<&str>) -> Result<(), Error> {
-    let message = json!({ "op": "update", "xaml": text, "xamlRel": rel, "retryDesign": retry_design,
+fn send_update(session: &mut Session, text: &str, rel: &str, skip_design_context: Option<&str>) -> Result<(), Error> {
+    let message = json!({ "op": "update", "xaml": text, "xamlRel": rel,
         "skipDesignContext": skip_design_context });
     session.child.write(&format!("{message}\n"))?;
     session.waiting_since = Some(Instant::now());
@@ -2025,6 +2038,7 @@ impl Main {
             output_check: Instant::now(),
             output_change: None,
             design_context_skipped: false,
+            design_safe: false,
             design_fallbacks: HashMap::new(),
             last_poll: Instant::now(),
             last_used: self.touch_counter,
@@ -2135,10 +2149,7 @@ impl Main {
         let path_key = preview_path_key(path);
         let window = self.windows.entry(key.to_string()).or_default();
         let failure = window.preview_failures.remove(&path_key);
-        let retry_design = failure.as_ref().is_some_and(|error| error["stage"] == "xaml");
-        if retry_design {
-            window.design_retries.insert(path_key.clone());
-        }
+        let failed_xaml = failure.as_ref().is_some_and(|error| error["stage"] == "xaml");
         if failure.as_ref().is_some_and(|error| error["stage"] == "start") {
             if let Some(csproj) = self.preview_projects.remove(&path_key) {
                 self.builds.remove(&csproj);
@@ -2147,7 +2158,7 @@ impl Main {
                 }
             }
         }
-        if self.sessions.get(key).is_some_and(|session| same_path(&session.xaml_path, path) || retry_design) {
+        if self.sessions.get(key).is_some_and(|session| same_path(&session.xaml_path, path) || failed_xaml) {
             self.stop_session(key);
         }
     }
@@ -2298,6 +2309,7 @@ impl Main {
                     "ok" => {
                         let design_context_type = ev["designContextType"].as_str();
                         session.design_context_skipped = design_context_type.is_some();
+                        session.design_safe = ev["designSafe"].as_bool().unwrap_or(false);
                         if let Some(type_name) = design_context_type {
                             session.design_fallbacks.insert(rendered_key.clone(), type_name.to_string());
                         } else {
@@ -2361,12 +2373,13 @@ impl Main {
                     page.post(json!({
                         "op": "frame",
                         "designContextSkipped": session.design_context_skipped,
+                        "designSafe": session.design_safe,
                         "seq": frame.seq,
                         "width": frame.width,
                         "height": frame.height,
                         "data": frame.data,
                     }));
-                    self.windows.entry(key.to_string()).or_default().remember_frame(path, frame, session.design_context_skipped);
+                    self.windows.entry(key.to_string()).or_default().remember_frame(path, frame, session.design_context_skipped, session.design_safe);
                 }
             }
 
@@ -2382,17 +2395,11 @@ impl Main {
             };
             if should_update && session.waiting_since.is_none() && died.is_none() && (page_switch || render_error.is_none()) {
                 let rel = rel_in_project(&session.project_dir, path);
-                let window = self.windows.get(key);
-                let retry_design = window.is_some_and(|window| window.design_retries.contains(&path_key));
                 let skip_design_context = session.design_fallbacks.get(&path_key).cloned();
-                match send_update(session, &text, &rel, retry_design, skip_design_context.as_deref()) {
+                match send_update(session, &text, &rel, skip_design_context.as_deref()) {
                     Ok(()) => {
-                        if let Some(window) = self.windows.get_mut(key) {
-                            window.design_retries.remove(&path_key);
-                        }
-                        if page_switch {
-                            session.design_context_skipped = false;
-                        }
+                        session.design_context_skipped = false;
+                        session.design_safe = false;
                         session.xaml_path = path.to_string();
                         session.version = Some(version);
                         session.pending_edit = None;
@@ -2420,7 +2427,8 @@ impl Main {
         if let Some((_, cached)) = self.windows.get(key).and_then(|window| window.frames.iter().find(|(path, _)| path == &path_key)) {
             let frame = &cached.frame;
             page.post(json!({ "op": "frame", "seq": frame.seq, "width": frame.width,
-                "height": frame.height, "data": frame.data, "cached": true, "designContextSkipped": cached.design_context_skipped }));
+                "height": frame.height, "data": frame.data, "cached": true,
+                "designContextSkipped": cached.design_context_skipped, "designSafe": cached.design_safe }));
         }
     }
 
@@ -3191,6 +3199,72 @@ impl Main {
         Vec::new()
     }
 
+    /// Keeps Go to Definition working after it opens a generated decompiled C# file.
+    /// The IDE's normal C# language server does not index files written in the
+    /// plugin directory, so symbols in those files are resolved locally and then
+    /// sent through the same background decompiler queue as AXAML symbols.
+    fn csharp_definition(&mut self, doc: &EditorDocument, at: Position) -> Vec<Location> {
+        let generated_type = generated_decompiled_type(&doc.path);
+        let project = host::project_of(&doc.path);
+        if let Some(project) = project.as_ref() {
+            if let Ok(locations) = project.lsp_definition(&doc.path, at) {
+                if !locations.is_empty() { return locations; }
+            }
+        }
+        let Some(offset) = text::offset(&doc.text, at) else { return Vec::new(); };
+        let Some((word_start, word_end, word)) = csharp_word_at(&doc.text, offset) else { return Vec::new(); };
+        let lines: Vec<&str> = doc.text.lines().collect();
+        let line_index = doc.text[..word_start].bytes().filter(|byte| *byte == b'\n').count();
+        let line = lines.get(line_index).copied().unwrap_or_default();
+        let line_start = doc.text[..word_start].rfind('\n').map_or(0, |index| index + 1);
+        let line_end = doc.text[word_start..]
+            .find('\n')
+            .map_or(doc.text.len(), |index| word_start + index);
+        let word_col = utf16_col(line, word_start.saturating_sub(line_start));
+
+        if let Some(type_name) = generated_type {
+            if word == type_name.rsplit('.').next().unwrap_or(&type_name) {
+                if let Some((line, col)) = find_type_decl_line(&lines, &word) {
+                    return vec![Location {
+                        path: doc.path.clone(),
+                        range: Range::new(Position::new(line, col), Position::new(line, col + utf16_len(&word))),
+                    }];
+                }
+            }
+            let prefix = &doc.text[line_start..word_start];
+            let suffix = &doc.text[word_end..line_end];
+            let owner = prefix
+                .trim_end()
+                .strip_suffix('.')
+                .and_then(|left| left.rsplit(|ch: char| !is_ident(ch)).next())
+                .filter(|name| !name.is_empty() && *name != "this")
+                .map(str::to_string)
+                .unwrap_or_else(|| type_name.rsplit('.').next().unwrap_or(&type_name).to_string());
+            let before = &line[..word_start.saturating_sub(line_start)];
+            let is_type_reference = before.contains("new ")
+                || before.trim_end().ends_with(':')
+                || before.trim_end().ends_with('<')
+                || (suffix.trim_start().chars().next().is_some_and(is_ident)
+                    && before.trim_end().split_whitespace().count() <= 2);
+            if prefix.trim_end().ends_with("using") {
+                return Vec::new();
+            }
+            let (key, kind) = if is_type_reference {
+                (format!("T|{word}"), DecompileKind::Type { name: word.clone() })
+            } else {
+                (
+                    format!("M|{owner}|{word}"),
+                    DecompileKind::Member { owner, member: word.clone() },
+                )
+            };
+            if let Some(cached) = self.decompile_index.get(&key) {
+                return vec![cached.clone().into_location()];
+            }
+            let _ = self.request_decompile_location(key, kind, &doc.path);
+        }
+        Vec::new()
+    }
+
     fn resolve_member_definition(
         &self,
         doc: &EditorDocument,
@@ -3771,6 +3845,7 @@ impl Providers for Main {
     fn definition(&mut self, doc: &EditorDocument, at: Position) -> Vec<Location> {
         match doc.language.as_str() {
             "axaml" | "xaml" => self.axaml_definition(doc, at),
+            "csharp" | "cs" => self.csharp_definition(doc, at),
             _ => Vec::new(),
         }
     }
@@ -4482,6 +4557,45 @@ namespace Demo.Views
     }
 
     #[test]
+    fn decompiled_csharp_files_keep_following_types_and_members() {
+        use openidea_plugin::mock::MockHost;
+        let _host = MockHost::install();
+        let source = r#"using Avalonia.Media;
+namespace Avalonia.Controls;
+public class ContentControl
+{
+    public IBrush Background { get; set; }
+    public void Focus() { }
+}
+"#;
+        let path = decompiled_file_path("Avalonia.Controls.ContentControl").unwrap();
+        let doc = EditorDocument {
+            path: path.clone(),
+            language: "csharp".into(),
+            version: 1,
+            text: source.into(),
+        };
+        let mut main = Main::default();
+        let at = |needle: &str| text::position(source, source.find(needle).unwrap() + 1);
+
+        let declaration = main.definition(&doc, at("ContentControl"));
+        assert_eq!(declaration.len(), 1);
+        assert_eq!(declaration[0].path, path);
+
+        let member = main.definition(&doc, at("Background"));
+        assert!(member.is_empty());
+        assert!(main.pending_decompiles.iter().any(|request| {
+            request.key == "M|ContentControl|Background"
+        }));
+
+        let type_ref = main.definition(&doc, at("IBrush"));
+        assert!(type_ref.is_empty());
+        assert!(main.pending_decompiles.iter().any(|request| {
+            matches!(&request.kind, DecompileKind::Type { name } if name == "IBrush")
+        }));
+    }
+
+    #[test]
     fn decompiled_definition_uses_cache_and_queues_missing_symbols() {
         use openidea_plugin::mock::MockHost;
         let host = MockHost::install();
@@ -4710,11 +4824,14 @@ namespace Avalonia.Controls
         let session_dir = session.session_dir.clone();
         assert!(session.waiting_since.is_some());
         let skipped_type = "Demo:Demo.ViewModels.ArchiveAddViewModel";
-        session.buf.push_str(&format!("{}\n", json!({ "type": "ok", "designContextType": skipped_type })));
+        session.buf.push_str(&format!("{}\n", json!({ "type": "ok", "designContextType": skipped_type, "designSafe": true })));
+        main.poll_preview(&host.invocation(), &key, &project, first, &page);
+        assert!(main.sessions[&key].design_safe);
         host.open_editor(second, "axaml", "<Window Width=\"260\"/>", &[]);
         main.poll_preview(&host.invocation(), &key, &project, second, &page);
         assert_eq!(main.sessions[&key].session_dir, session_dir);
         assert_eq!(main.sessions[&key].xaml_path, second);
+        assert!(!main.sessions[&key].design_safe);
         assert_eq!(main.sessions[&key].design_fallbacks[&preview_path_key(first)], skipped_type);
         assert!(!main.sessions[&key].design_fallbacks.contains_key(&preview_path_key(second)));
         let session = main.sessions.get_mut(&key).unwrap();
@@ -4726,6 +4843,26 @@ namespace Avalonia.Controls
         let update = main.sessions[&key].child.poll(10_000).unwrap().stdout;
         assert!(update.contains(&format!("\"skipDesignContext\":\"{skipped_type}\"")), "{update}");
         assert_eq!(host.process_runs().len(), 1, "only evaluate project properties once");
+    }
+
+    #[test]
+    fn constructor_fallback_warning_stays_with_cached_axaml_frame() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install();
+        let path = "/project/Views/Example.axaml";
+        let other_path = "/project/Views/Other.axaml";
+        let key = "/project";
+        let mut main = Main::default();
+        let window = main.windows.entry(key.into()).or_default();
+        window.remember_frame(path, Frame { seq: 1, width: 20, height: 16, data: "frame".into() }, false, true);
+        window.remember_frame(other_path, Frame { seq: 2, width: 20, height: 16, data: "frame".into() }, false, false);
+        let page = PreviewPage("test");
+        main.send_preview_snapshot(key, path, &page, true);
+        main.send_preview_snapshot(key, other_path, &page, true);
+        let messages: Vec<Value> = host.view_messages().iter().map(|(_, text)| serde_json::from_str(text).unwrap()).collect();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["designSafe"], true);
+        assert_eq!(messages[1]["designSafe"], false);
     }
 
     #[test]

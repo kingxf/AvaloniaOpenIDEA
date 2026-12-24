@@ -1,6 +1,6 @@
 use openidea_plugin::providers::{CompletionItem, CompletionKind};
 
-use crate::{axaml_diagnostics::control_members, case_matching_filter, range_for};
+use crate::{axaml_diagnostics::{control_members, universal_value_rule}, case_matching_filter, range_for};
 
 pub(super) fn complete(source: &str, caret: usize) -> Option<Vec<CompletionItem>> {
     let AttributeContext::Value { control, attribute, start, end } = attribute_at(source, caret)? else {
@@ -32,7 +32,7 @@ pub(super) fn complete(source: &str, caret: usize) -> Option<Vec<CompletionItem>
             .iter()
             .map(|label| {
                 let mut item = CompletionItem::new(label, kind);
-                item.detail = Some(value_type.into());
+                item.detail = Some(value_type.clone());
                 item.replace = Some(replace);
                 item.filter_text = case_matching_filter(label, prefix);
                 item
@@ -41,47 +41,151 @@ pub(super) fn complete(source: &str, caret: usize) -> Option<Vec<CompletionItem>
     )
 }
 
-fn property_values(control: &str, attribute: &str) -> Option<(&'static str, Vec<&'static str>)> {
+fn property_values(control: &str, attribute: &str) -> Option<(String, Vec<String>)> {
     if let Some((kind, values)) = values_for_attribute(attribute) {
-        return Some((kind, values.to_vec()));
+        return Some((kind.to_string(), values.iter().map(|value| (*value).to_string()).collect()));
     }
-    let rule = control_members(control)?.get(attribute)?;
-    let (first, _) = rule.split_once('|')?;
+    // Third-party tags are often prefixed (`u:Button`); the local name still
+    // matches the standard control schema for inherited enum properties.
+    let control = control.rsplit(':').next().unwrap_or(control);
+    if let Some(rule) = control_members(control).and_then(|members| members.get(attribute)) {
+        if let Some((first, _)) = rule.split_once('|') {
+            let kind = if first == "True" { "Boolean" } else { "Enum" };
+            return Some((
+                kind.to_string(),
+                rule.split('|').map(str::to_string).collect(),
+            ));
+        }
+    }
+    // Custom/unknown controls: fall back to the universal enum/boolean rule for
+    // this attribute name, so standard values still appear without axsg-lsp.
+    let rule = universal_value_rule(attribute)?;
+    let first = rule.split('|').next().unwrap_or_default();
     let kind = if first == "True" { "Boolean" } else { "Enum" };
-    Some((kind, rule.split('|').collect()))
+    Some((kind.to_string(), rule.split('|').map(str::to_string).collect()))
 }
 
 pub(super) fn is_attribute_value(source: &str, caret: usize) -> bool {
     matches!(attribute_at(source, caret), Some(AttributeContext::Value { .. }))
 }
 
+/// True when the caret is on an attribute name inside a start tag.
+pub(super) fn is_attribute_name(source: &str, caret: usize) -> bool {
+    matches!(attribute_at(source, caret), Some(AttributeContext::Name { .. }))
+}
+
 pub(super) fn complete_attributes(source: &str, caret: usize) -> Vec<CompletionItem> {
     let Some(AttributeContext::Name { control, start, end, used, has_equals }) = attribute_at(source, caret) else {
         return Vec::new();
     };
-    let Some(members) = control_members(control) else { return Vec::new() };
     let prefix = &source[start..caret];
     let replace = Some(range_for(source, start, end));
     let mut items = Vec::new();
-    for (name, rule) in members {
-        if used.contains(&name.as_str())
-            || !name.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-        {
+    if let Some(members) = control_members(control) {
+        for (name, rule) in members {
+            if used.contains(&name.as_str())
+                || !name.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            {
+                continue;
+            }
+            if rule.starts_with("#event:") {
+                let mut item = CompletionItem::new(name, CompletionKind::Event);
+                item.replace = replace;
+                item.filter_text = case_matching_filter(name, prefix);
+                if !has_equals {
+                    item.insert_text = format!("{name}=\"$0\"");
+                    item.snippet = true;
+                }
+                items.push(item);
+            } else {
+                if is_read_only_property(name) {
+                    continue;
+                }
+                let mut item = CompletionItem::new(name, CompletionKind::Property);
+                item.detail = property_detail(rule);
+                item.replace = replace;
+                item.filter_text = case_matching_filter(name, prefix);
+                if !has_equals {
+                    item.insert_text = format!("{name}=\"$0\"");
+                    item.snippet = true;
+                }
+                items.push(item);
+            }
+        }
+    } else if prefix.is_empty() {
+        return Vec::new();
+    }
+    for &(name, rule) in attached_properties() {
+        if used.contains(&name) || !name.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)) {
             continue;
         }
-        if rule.starts_with("#event:") {
-            let mut item = CompletionItem::new(name, CompletionKind::Event);
-            item.replace = replace;
-            item.filter_text = case_matching_filter(name, prefix);
-            if !has_equals {
-                item.insert_text = format!("{name}=\"$0\"");
-                item.snippet = true;
-            }
-            items.push(item);
+        let mut item = CompletionItem::new(name, CompletionKind::Property);
+        item.detail = property_detail(rule);
+        item.replace = replace;
+        item.filter_text = case_matching_filter(name, prefix);
+        if !has_equals {
+            item.insert_text = format!("{name}=\"$0\"");
+            item.snippet = true;
         }
+        items.push(item);
     }
     items.sort_by(|left, right| left.label.cmp(&right.label));
     items
+}
+
+/// Properties that are runtime state or visual-tree internals rather than
+/// useful XAML attributes; keep them out of completion (diagnostics still use
+/// the full schema).
+fn is_read_only_property(name: &str) -> bool {
+    matches!(
+        name,
+        "ActualThemeVariant"
+            | "Bounds"
+            | "DesiredSize"
+            | "Dispatcher"
+            | "IsArrangeValid"
+            | "IsEffectivelyEnabled"
+            | "IsEffectivelyVisible"
+            | "IsFocused"
+            | "IsInitialized"
+            | "IsKeyboardFocusWithin"
+            | "IsLoaded"
+            | "IsMeasureValid"
+            | "IsPointerOver"
+            | "IsPressed"
+            | "Parent"
+            | "Presenter"
+            | "TemplatedParent"
+    )
+}
+
+fn property_detail(rule: &str) -> Option<String> {
+    let detail = match rule {
+        "" => return None,
+        "#number" => "Number",
+        "#integer" => "Integer",
+        "True|False" => "Boolean",
+        _ => "Enum",
+    };
+    Some(detail.to_string())
+}
+
+/// Common attached attributes, offered for controls whose schema does not list
+/// them (attached properties are declared on Grid/Canvas/DockPanel/ScrollViewer).
+fn attached_properties() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("Grid.Row", "#integer"),
+        ("Grid.Column", "#integer"),
+        ("Grid.RowSpan", "#integer"),
+        ("Grid.ColumnSpan", "#integer"),
+        ("Canvas.Left", "#number"),
+        ("Canvas.Top", "#number"),
+        ("Canvas.Right", "#number"),
+        ("Canvas.Bottom", "#number"),
+        ("DockPanel.Dock", "Left|Top|Right|Bottom"),
+        ("ScrollViewer.HorizontalScrollBarVisibility", "Disabled|Auto|Hidden|Visible"),
+        ("ScrollViewer.VerticalScrollBarVisibility", "Disabled|Auto|Hidden|Visible"),
+    ]
 }
 
 pub(super) fn values_for_attribute(attribute: &str) -> Option<(&'static str, &'static [&'static str])> {
@@ -276,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn offers_events_and_waits_for_quotes_to_offer_property_values() {
+    fn offers_events_properties_and_waits_for_quotes_to_offer_property_values() {
         let source = "<TextBox los />";
         let caret = source.find("los").unwrap() + 3;
         let items = complete_attributes(source, caret);
@@ -287,11 +391,37 @@ mod tests {
         let source = "<StackPanel horizontalalignment />";
         let caret = source.find("alignment").unwrap() + "alignment".len();
         let items = complete_attributes(source, caret);
-        assert!(items.is_empty());
+        let property = items
+            .iter()
+            .find(|item| item.label == "HorizontalAlignment")
+            .unwrap();
+        assert_eq!(property.kind, Some(CompletionKind::Property));
+        assert_eq!(property.insert_text, "HorizontalAlignment=\"$0\"");
+        assert!(property.snippet);
+
+        // Attached properties are offered too, while runtime-only state is not.
+        let source = "<Button Grid.Ro />";
+        let caret = source.find("Grid.Ro").unwrap() + "Grid.Ro".len();
+        let items = complete_attributes(source, caret);
+        assert!(items.iter().any(|item| item.label == "Grid.Row"));
+        assert!(complete_attributes("<Button Bounds />", "<Button Bounds".len())
+            .iter()
+            .all(|item| item.label != "Bounds" && item.label != "ActualThemeVariant"));
 
         assert!(complete_at_marker("<Button ClickMode=| />").is_none());
         let items = complete_at_marker("<Button ClickMode=\"|\" />").unwrap();
         assert!(items.iter().any(|item| item.insert_text == "Press"));
+    }
+
+    #[test]
+    fn offers_enum_values_for_custom_and_prefixed_controls() {
+        let items = complete_at_marker(r#"<local:Widget FontWeight="Se|" />"#).unwrap();
+        assert!(
+            items.iter().any(|item| item.label == "SemiBold"),
+            "universal Avalonia enum rules also cover custom controls"
+        );
+        let items = complete_at_marker(r#"<u:Button ClickMode="Pr|" />"#).unwrap();
+        assert!(items.iter().any(|item| item.label == "Press"));
     }
 
     #[test]

@@ -62,6 +62,11 @@ pub(super) fn diagnostics(
 pub(super) fn action(doc: &Document, selection: Range) -> Option<CodeAction> {
     let start = text::offset(&doc.text, selection.start)?;
     let end = text::offset(&doc.text, selection.end)?;
+    // Cursor moves and selections away from an empty attribute value are the
+    // common case; avoid parsing the whole document for them.
+    if !may_hit_empty_attribute(&doc.text, start, end) {
+        return None;
+    }
     let document = roxmltree::Document::parse(&doc.text).ok()?;
     document.root_element().attribute((XAML_XMLNS, "Class"))?;
     let event = empty_events(&document).find(|event| {
@@ -134,6 +139,54 @@ pub(super) fn resolve(doc: &Document, mut action: CodeAction) -> Result<CodeActi
     Ok(action)
 }
 
+/// Cheap rejection before parsing the XML document for event quick fixes:
+/// the selection must be inside a start tag that contains an empty quoted
+/// attribute (`=""` or `=''`). Ambiguous quote states fall through to parsing.
+fn may_hit_empty_attribute(source: &str, start: usize, end: usize) -> bool {
+    let start = start.min(source.len());
+    let end = end.min(source.len()).max(start);
+    let Some(before) = source.get(..start) else { return false };
+    let Some(lt) = before.rfind('<') else { return false };
+    if before.rfind('>').is_some_and(|gt| gt > lt) && quotes_balanced(&before[lt..]) {
+        return false;
+    }
+    let tail = source.get(lt..).unwrap_or_default();
+    let tag_len = tag_end(tail);
+    if end > lt + tag_len {
+        return false;
+    }
+    let region = &tail[..tag_len];
+    region.contains("\"\"") || region.contains("''")
+}
+
+/// Byte index of the first `>` outside quotes, or the text length.
+fn tag_end(text: &str) -> usize {
+    let mut quote: Option<char> = None;
+    for (index, ch) in text.char_indices() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '>' => return index,
+            None => {}
+        }
+    }
+    text.len()
+}
+
+fn quotes_balanced(text: &str) -> bool {
+    let mut quote: Option<char> = None;
+    for ch in text.chars() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None => {}
+        }
+    }
+    quote.is_none()
+}
+
 fn class_body_start(source: &str, path: &str, namespace: &str, class_name: &str) -> Option<(usize, String)> {
     let declared_namespace = source.lines().find_map(|line| {
         line.trim_start().strip_prefix("namespace ")
@@ -175,6 +228,14 @@ mod tests {
         let caret = text::position(source, source.find("LostFocus=\"\"").unwrap() + "LostFocus=\"".len());
         let selection = Range::new(caret, caret);
         let item = action(&doc, selection).unwrap();
+        let attr_start = source.find("LostFocus").unwrap();
+        let on_name = Range::new(
+            text::position(source, attr_start),
+            text::position(source, attr_start + "LostFocus".len()),
+        );
+        assert!(action(&doc, on_name).is_some(), "selection on the attribute name also offers the quick fix");
+        let body = text::position(source, source.find("TextBox").unwrap() + 2);
+        assert!(action(&doc, Range::new(body, body)).is_none(), "text content is rejected before parsing");
         let resolved = resolve(&doc, item.clone()).unwrap();
         assert_eq!(resolved.edits[0].1[0].range, selection);
         assert_eq!(resolved.edits[0].1[0].text, "OnSearchLostFocus2");

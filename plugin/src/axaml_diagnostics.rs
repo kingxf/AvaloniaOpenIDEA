@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use openidea_plugin::{Diagnostic, Severity};
@@ -12,10 +12,53 @@ const XAML_NS: &str = "http://schemas.microsoft.com/winfx/2006/xaml";
 type ControlSchema = HashMap<String, HashMap<String, String>>;
 static SCHEMA: OnceLock<ControlSchema> = OnceLock::new();
 
-pub(super) fn control_members(control: &str) -> Option<&'static HashMap<String, String>> {
+/// Parses the embedded schema once so the first completion or diagnostics call
+/// does not pay the JSON parse cost inside the editor-provider budget.
+pub(super) fn warm_schema() {
+    let _ = schema();
+}
+
+fn schema() -> &'static ControlSchema {
     SCHEMA.get_or_init(|| {
         serde_json::from_str(include_str!("axaml-schema.json")).expect("bundled Avalonia schema")
-    }).get(control)
+    })
+}
+
+pub(super) fn control_members(control: &str) -> Option<&'static HashMap<String, String>> {
+    schema().get(control)
+}
+
+/// Attribute name -> enum/boolean rule collected across every control in the
+/// schema (only rules that are identical on all controls). This lets value
+/// completion suggest standard Avalonia enum values on custom or third-party
+/// controls that are not in the schema themselves.
+static ATTRIBUTE_RULES: OnceLock<HashMap<String, String>> = OnceLock::new();
+
+pub(super) fn universal_value_rule(attribute: &str) -> Option<String> {
+    let rules = ATTRIBUTE_RULES.get_or_init(|| {
+        let mut rules: HashMap<String, String> = HashMap::new();
+        let mut conflicts: HashSet<String> = HashSet::new();
+        for members in schema().values() {
+            for (name, rule) in members {
+                // Enum, flags and boolean rules list their choices with `|`.
+                if !rule.contains('|') || rule.starts_with("#event:") {
+                    continue;
+                }
+                match rules.get(name) {
+                    Some(existing) if existing != rule => {
+                        conflicts.insert(name.clone());
+                    }
+                    Some(_) => {}
+                    None => {
+                        rules.insert(name.clone(), rule.clone());
+                    }
+                }
+            }
+        }
+        rules.retain(|name, _| !conflicts.contains(name));
+        rules
+    });
+    rules.get(attribute).cloned()
 }
 
 pub(super) fn check(source: &str, chinese: bool) -> Vec<Diagnostic> {

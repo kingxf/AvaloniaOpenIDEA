@@ -54,6 +54,17 @@
   button:active { transform: translateY(1px); }
   button:disabled { opacity: .45; cursor: default; pointer-events: none; }
   button.primary { border-color: var(--accent); color: var(--accent); }
+  button.active { border-color: var(--accent); color: var(--accent); }
+  .zoom-box { display: inline-flex; align-items: center; gap: 3px; color: var(--fg-muted); flex: 0 0 auto; }
+  #zoom {
+    width: 48px; font: inherit; color: var(--fg); background: var(--bg);
+    border: 1px solid var(--border); border-radius: 4px;
+    padding: 2px 4px; line-height: 16px; text-align: right;
+    -moz-appearance: textfield; appearance: textfield;
+  }
+  #zoom::-webkit-outer-spin-button, #zoom::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+  #zoom:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
+  #zoom:disabled { opacity: .45; }
   .status-dot.warning { background: var(--warning); }
   .stage {
     position: relative; flex: 1 1 auto; min-height: 0;
@@ -128,7 +139,12 @@
     <span id="file" title=""></span>
     <span id="status">Starting…</span>
     <button id="settings" title="Open the Avalonia preview settings">Settings</button>
-    <button id="zoom" title="Toggle between fit-to-window and actual size">100%</button>
+    <span class="zoom-box">
+      <input id="zoom" type="number" min="10" max="800" step="10" value="100"
+             aria-label="Preview zoom percentage" title="Preview zoom percentage" />
+      <span>%</span>
+      <button id="zoomFit" title="Fit the page to the preview pane">Fit</button>
+    </span>
     <button id="restart" class="primary" title="Restart the previewer using the existing build">Restart</button>
   </div>
   <div class="stage" id="stage">
@@ -169,7 +185,8 @@
   var fileEl = document.getElementById("file");
   var dot = document.getElementById("dot");
   var spinner = document.getElementById("spinner");
-  var zoomBtn = document.getElementById("zoom");
+  var zoomInput = document.getElementById("zoom");
+  var zoomFitBtn = document.getElementById("zoomFit");
   var restartBtn = document.getElementById("restart");
   var settingsBtn = document.getElementById("settings");
   var openSettingsBtn = document.getElementById("open-settings");
@@ -190,7 +207,9 @@
   var needsSnapshot = true;
   var waitingForBuild = false;
   var requestPending = false;
-  var actualSize = false;
+  var zoomMode = "fit";
+  var zoomScale = 1;
+  var zoomValueOnFocus = "";
   var previewDisabled = false;
   var previewFailed = false;
   var chinese = false;
@@ -203,8 +222,11 @@
     openSettingsBtn.textContent = tr("Open Preview Settings", "打开预览设置");
     restartBtn.textContent = previewFailed ? tr("Retry", "重试") : tr("Restart", "重新启动");
     restartBtn.title = tr("Restart the previewer using the existing build", "使用已有构建产物重新启动预览");
-    zoomBtn.textContent = actualSize ? tr("Fit", "适应窗口") : "100%";
-    zoomBtn.title = actualSize ? tr("Fit the page to the preview pane", "缩放至适合预览面板") : tr("Show the page at actual size", "按实际大小显示");
+    zoomFitBtn.textContent = tr("Fit", "适应窗口");
+    zoomFitBtn.title = tr("Fit the page to the preview pane", "缩放至适合预览面板");
+    zoomFitBtn.classList.toggle("active", zoomMode === "fit");
+    zoomInput.title = tr("Preview zoom percentage (10-800%); click Fit for automatic sizing", "预览缩放比例（10-800%）；点击「适应窗口」自动缩放");
+    zoomInput.setAttribute("aria-label", tr("Preview zoom percentage", "预览缩放百分比"));
     frame.alt = tr("Avalonia preview", "Avalonia 预览");
     sink.setAttribute("aria-label", tr("Preview keyboard input", "预览键盘输入"));
     document.getElementById("disabled-title").textContent = tr("Preview is disabled", "预览已关闭");
@@ -295,17 +317,30 @@
     empty.style.display = "block";
   }
 
-  function layoutFrame() {
-    if (!hasFrame || frameW <= 0 || frameH <= 0) return;
+  function clampZoomPercent(value) {
+    var number = Number(value);
+    if (!isFinite(number) || value === "" || value === null) return null;
+    return Math.min(800, Math.max(10, Math.round(number)));
+  }
+
+  function fitScale() {
+    if (!hasFrame || frameW <= 0 || frameH <= 0) return 1;
     var pad = 24;
     var availW = Math.max(40, stage.clientWidth - pad);
     var availH = Math.max(40, stage.clientHeight - pad);
-    var scale = 1;
-    if (!actualSize) scale = Math.min(1, availW / frameW, availH / frameH);
+    return Math.min(1, availW / frameW, availH / frameH);
+  }
+
+  function layoutFrame() {
+    if (!hasFrame || frameW <= 0 || frameH <= 0) return;
+    var scale = zoomMode === "manual" ? zoomScale : fitScale();
     var w = Math.max(1, Math.round(frameW * scale * 100) / 100);
     var h = Math.max(1, Math.round(frameH * scale * 100) / 100);
     frameWrap.style.width = w + "px";
     frameWrap.style.height = h + "px";
+    if (document.activeElement !== zoomInput) {
+      zoomInput.value = String(Math.round(scale * 100));
+    }
   }
 
   function showFrame(data, width, height) {
@@ -330,7 +365,8 @@
     previewDisabled = value;
     disabledBox.style.display = value ? "block" : "none";
     restartBtn.disabled = value;
-    zoomBtn.disabled = value;
+    zoomInput.disabled = value;
+    zoomFitBtn.disabled = value;
     if (value) {
       hasFrame = false;
       frame.removeAttribute("src");
@@ -706,10 +742,38 @@
     }
   });
 
-  zoomBtn.addEventListener("click", function () {
-    actualSize = !actualSize;
+  zoomFitBtn.addEventListener("click", function () {
+    zoomMode = "fit";
     updateToolbar();
     layoutFrame();
+  });
+  function applyZoomInput() {
+    var percent = clampZoomPercent(zoomInput.value);
+    if (percent === null) {
+      zoomInput.value = String(Math.round((zoomMode === "manual" ? zoomScale : fitScale()) * 100));
+      updateToolbar();
+      layoutFrame();
+      return;
+    }
+    zoomMode = "manual";
+    zoomScale = percent / 100;
+    zoomInput.value = String(percent);
+    updateToolbar();
+    layoutFrame();
+  }
+  zoomInput.addEventListener("focus", function () {
+    zoomValueOnFocus = zoomInput.value;
+  });
+  zoomInput.addEventListener("change", applyZoomInput);
+  zoomInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      zoomInput.blur();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      zoomInput.value = zoomValueOnFocus;
+      zoomInput.blur();
+    }
   });
 
   function openSettings() {

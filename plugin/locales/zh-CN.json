@@ -26,6 +26,6 @@
   "Stop an unused preview process after this many seconds to save memory. Opening an AXAML editor starts it again from existing output.": "预览进程空闲超过此时间后自动关闭，以节省内存。打开 AXAML 时会使用已有构建产物重新启动。",
   "Render timeout (seconds)": "渲染等待超时（秒）",
   "Pause a render if the Avalonia designer does not report a result within this time. This is separate from OpenIDEA's fixed 500 ms editor-provider timeout.": "设计器超过此时间未返回结果时暂停预览。此项与 OpenIDEA 的 500 毫秒编辑器请求超时独立。",
-  "ViewModel scan file limit": "ViewModel 扫描文件上限",
-  "Maximum number of C# files inspected to provide CommunityToolkit.MVVM suggestions. Lower this in very large projects to reduce work during editor requests; a lower value can miss ViewModels outside the scan.": "提供 CommunityToolkit.MVVM 补全时最多扫描的 C# 文件数。大型项目可以降低此值来减轻编辑器请求负担，但可能漏掉部分 ViewModel。"
+  "Project C# file index limit": "项目 C# 文件索引上限",
+  "Maximum number of C# files listed for the background ViewModel index. After startup the plugin caches ViewModel properties and commands in the background so binding completion stays fast; raise this for very large projects (default 20000).": "后台 ViewModel 索引最多列出的 C# 文件数。插件启动后会在后台缓存 ViewModel 的属性与命令，让绑定补全保持流畅；超大项目可调高此值（默认 20000）。"
 }

@@ -56,11 +56,11 @@
     },
     "editor.scanFileLimit": {
       "type": "integer",
-      "title": "ViewModel scan file limit",
-      "description": "Maximum number of C# files inspected to provide CommunityToolkit.MVVM suggestions. Lower this in very large projects to reduce work during editor requests; a lower value can miss ViewModels outside the scan.",
-      "default": 300,
-      "minimum": 50,
-      "maximum": 2000
+      "title": "Project C# file index limit",
+      "description": "Maximum number of C# files listed for the background ViewModel index. After startup the plugin caches ViewModel properties and commands in the background so binding completion stays fast; raise this for very large projects (default 20000).",
+      "default": 20000,
+      "minimum": 100,
+      "maximum": 100000
     }
   }
 }

@@ -6,14 +6,20 @@ All notable changes to **Avalonia UI for OpenIDEA** (`kingxf.avalonia`).
 
 ---
 
-## v0.1.29 — AXAML editor performance / AXAML 编辑性能
+## v0.1.29 — 2026-12-24 — AXAML editor performance / AXAML 编辑性能
 
 - Enum and boolean suggestions are scoped to quoted values. Idle previews poll less often. Ordinary AXAML completion and diagnostics avoid starting a ViewModel scan.
 - Preview now yields to editing: while completion, diagnostics or navigation observe document changes, preview polling is skipped and the page polls slower; XAML updates wait for a typing pause before rendering (default 800 ms, adjustable).
+- Preview waits for valid XAML: while the embedded AXAML checks report errors (half-typed tags, attribute names or values), the last good frame stays on screen with a status hint and broken intermediate states are not rendered; the preview refreshes automatically once the document is valid again.
+- Preview toolbar zoom is a percentage input (10%–800%, default Fit) with a Fit button for automatic sizing, in addition to the previous Fit / 100% behavior.
 - Prism/DI apps whose `App.Initialize`/`CreateShell` crashes in the designer (for example resolving a window that needs a live top level) now preview through a design-only host shim that loads the real `App.axaml` styles without running the app shell. HostApp output on Windows is decoded with the system OEM code page, so Chinese paths and error messages are no longer garbled.
+- AXAML completion is faster and less dependent on `axsg-lsp`: the embedded schema now covers 188 standard Avalonia controls (~24,700 properties/events) and is preloaded at startup; properties, events and common attached properties are suggested immediately (with `Name="$0"` snippets), and enum/boolean value rules are shared across all controls so standard Avalonia enum values also complete on custom or prefixed controls. Attribute-name and value lists are reported as incomplete to the host (`completion_list`), so typing further in the same word asks only this plugin and skips the language-server round-trip. A background ViewModel index lists up to `editor.scanFileLimit` C# files (default 20,000, max 100,000) once and scans ViewModel-like files in short timer slices, pausing while you type; focused binding completion reads only the current view's ViewModel files on demand. Event quick fixes skip parsing the whole document when the selection is not on an empty attribute, and repeated C# provider calls for the same document version reuse the cached scan.
 - 枚举和布尔候选仅在引号内提供。预览静止时降低轮询频率，普通 AXAML 补全和行内诊断跳过 ViewModel 磁盘扫描。
 - 预览让位于编辑：当补全、诊断或跳转观察到文档变化时，跳过预览轮询并让预览页面降低轮询频率；XAML 更新会等待停止输入一段时间后再渲染（默认 800 毫秒，可调整）。
+- 预览等待 XAML 有效后再刷新：内嵌 AXAML 检查报告错误时（标签、属性名或属性值尚未输完），预览区保留上一帧正常画面并显示状态提示，不渲染半成品；文档恢复有效后自动刷新预览。
+- 预览工具栏缩放改为百分比输入框（10%–800%，默认「适应窗口」），并保留「适应窗口」按钮用于恢复自动缩放。
 - Prism/依赖注入应用如果在设计器里因 `App.Initialize`/`CreateShell` 崩溃（例如解析需要真实窗口的 MainWindow），现在会改用设计期宿主 shim 预览：只加载真实 `App.axaml` 样式、不执行应用外壳初始化。Windows 下 HostApp 输出按系统 OEM 代码页解码，中文路径和错误信息不再乱码。
+- AXAML 补全更快、更少依赖 `axsg-lsp`：内嵌 schema 扩展为 188 个标准 Avalonia 控件（约 24700 个属性/事件），并在启动时预热；属性、事件和常见附加属性直接即时返回（可插入 `Name="$0"` 片段），枚举/布尔取值规则在所有控件间共享，因此自定义或带前缀控件上的标准 Avalonia 枚举值也能补全。属性名与属性值补全会声明 `incomplete`（`completion_list`），同一单词内继续输入时宿主只询问本插件，跳过语言服务器往返。后台 ViewModel 索引只列出一次 C# 文件（上限 `editor.scanFileLimit`，默认 20000、最大 100000），再用短定时器时间片扫描 ViewModel 类文件并在输入时暂停；当前视图的绑定补全按需只读取对应 ViewModel 文件。事件快速修复在光标不在空属性值时跳过整份文档解析；同一文档版本重复触发 C# 提供器时复用已扫描缓存。
 
 ## v0.1.28 — AXAML completion / AXAML 补全
 

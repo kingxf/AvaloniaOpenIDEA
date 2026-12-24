@@ -14,7 +14,7 @@ use base64::engine::general_purpose::STANDARD;
 use openidea_plugin::diagnostics::DiagnosticsProvider;
 use openidea_plugin::host::{self, Child, Command};
 use openidea_plugin::providers::{
-    CompletionItem, CompletionKind, Document as EditorDocument, Providers,
+    CompletionItem, CompletionKind, CompletionList, Document as EditorDocument, Providers,
 };
 use openidea_plugin::text;
 use openidea_plugin::views::{Body, View, ViewEvent, Viewport, Views};
@@ -87,6 +87,10 @@ const DECOMPILER_FILES: [(&str, &[u8]); 4] = [
 
 /// Timer event that runs queued background decompilations and auto-opens the result.
 const DECOMPILE_TIMER: &str = "decompile-poll";
+const MVVM_INDEX_TIMER: &str = "mvvm-index";
+const EDITOR_SCAN_FILE_LIMIT_DEFAULT: u64 = 20_000;
+const EDITOR_SCAN_FILE_LIMIT_MIN: u64 = 100;
+const EDITOR_SCAN_FILE_LIMIT_MAX: u64 = 100_000;
 const DOCUMENTED_SOURCE_PREFIX: &str = "AvaloniaDecompiled-docs-nav-";
 
 #[derive(Clone)]
@@ -236,7 +240,42 @@ struct MvvmSymbols {
 struct MvvmIndex {
     generation: Option<u64>,
     files: HashMap<String, MvvmSymbols>,
+    /// Document path -> version whose text produced `files[path]`.
+    versions: HashMap<String, u64>,
+    /// Per-document keys (`dataType|stem`) whose focused ViewModel scan ran.
+    prepared: HashSet<String>,
     scanned: bool,
+    /// Project root the file list and background candidates belong to.
+    root: String,
+    /// All project `.cs` paths from the last `find_files` sweep.
+    cs_files: Vec<String>,
+    cs_files_loaded: bool,
+    /// ViewModel-like files waiting for the incremental background scan.
+    candidates: Vec<String>,
+    next_candidate: usize,
+    timer_active: bool,
+}
+
+impl MvvmIndex {
+    fn reset(&mut self) {
+        self.files.clear();
+        self.versions.clear();
+        self.prepared.clear();
+        self.scanned = false;
+        self.root.clear();
+        self.cs_files.clear();
+        self.cs_files_loaded = false;
+        self.candidates.clear();
+        self.next_candidate = 0;
+        self.timer_active = false;
+    }
+
+    fn reset_documents(&mut self) {
+        self.prepared.clear();
+        self.cs_files_loaded = false;
+        self.candidates.clear();
+        self.next_candidate = 0;
+    }
 }
 
 /// One rendered picture produced by the bridge.
@@ -269,6 +308,9 @@ struct Session {
     /// Document version last sent to the previewer.
     version: Option<u64>,
     pending_edit: Option<(u64, Instant)>,
+    /// (path key, version) currently withheld from the previewer because the
+    /// embedded AXAML checks report errors while the user is still editing.
+    blocked_edit: Option<(String, u64)>,
     waiting_since: Option<Instant>,
     outputs: [FileStat; 4],
     output_check: Instant,
@@ -448,6 +490,13 @@ fn base_name(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+/// Candidate ViewModel file for the background MVVM index. Files with an
+/// explicit `x:DataType` or a view-matching name are also found on demand.
+fn is_viewmodel_candidate(path: &str) -> bool {
+    let name = base_name(path).to_ascii_lowercase();
+    name.contains("viewmodel") || name.ends_with("vm.cs")
+}
+
 /// Compares two paths from different host APIs, ignoring separator style and case.
 fn same_path(a: &str, b: &str) -> bool {
     norm(a).eq_ignore_ascii_case(&norm(b))
@@ -492,6 +541,16 @@ fn tail(text: &str, max_chars: usize) -> String {
     } else {
         text.chars().skip(count - max_chars).collect()
     }
+}
+
+/// True when the embedded AXAML checks report errors for `text` (XML syntax,
+/// unknown property or invalid literal). Preview updates are withheld until
+/// the document is valid again, keeping the last good picture on screen while
+/// the user is still typing.
+fn preview_xaml_has_errors(text: &str) -> bool {
+    axaml_diagnostics::check(text, false)
+        .into_iter()
+        .any(|diagnostic| diagnostic.severity == Severity::Error)
 }
 
 // ---------------------------------------------------------------------------
@@ -2096,6 +2155,7 @@ impl Main {
             stderr_tail: String::new(),
             version: None,
             pending_edit: None,
+            blocked_edit: None,
             waiting_since: None,
             outputs,
             output_check: Instant::now(),
@@ -2474,7 +2534,13 @@ impl Main {
                 }
             }
 
-            let should_update = if page_switch || session.version.is_none() {
+            let blocked = session
+                .blocked_edit
+                .as_ref()
+                .is_some_and(|(blocked_path, blocked_version)| *blocked_path == path_key && *blocked_version == version);
+            let should_update = if blocked {
+                false
+            } else if page_switch || session.version.is_none() {
                 true
             } else if session.version == Some(version) {
                 false
@@ -2489,17 +2555,32 @@ impl Main {
                 since.elapsed() >= Duration::from_millis(quiet_ms)
             };
             if should_update && session.waiting_since.is_none() && died.is_none() && (page_switch || render_error.is_none()) {
-                let rel = rel_in_project(&session.project_dir, path);
-                let skip_design_context = session.design_fallbacks.get(&path_key).cloned();
-                match send_update(session, &text, &rel, skip_design_context.as_deref()) {
-                    Ok(()) => {
-                        session.design_context_skipped = false;
-                        session.design_safe = false;
-                        session.xaml_path = path.to_string();
-                        session.version = Some(version);
-                        session.pending_edit = None;
+                // Preview has the lowest priority: while the embedded AXAML
+                // checks report errors (for example half-typed tags, attribute
+                // names or values), keep the last good preview instead of
+                // rendering the broken intermediate state.
+                if preview_xaml_has_errors(&text) {
+                    session.blocked_edit = Some((path_key.clone(), version));
+                    session.pending_edit = None;
+                    page.post(json!({
+                        "op": "status",
+                        "text": "Fix XAML errors to refresh the preview",
+                        "zh": "修复 XAML 错误后刷新预览",
+                    }));
+                } else {
+                    let rel = rel_in_project(&session.project_dir, path);
+                    let skip_design_context = session.design_fallbacks.get(&path_key).cloned();
+                    match send_update(session, &text, &rel, skip_design_context.as_deref()) {
+                        Ok(()) => {
+                            session.design_context_skipped = false;
+                            session.design_safe = false;
+                            session.xaml_path = path.to_string();
+                            session.version = Some(version);
+                            session.pending_edit = None;
+                            session.blocked_edit = None;
+                        }
+                        Err(error) => died = Some(format!("Cannot send XAML to the previewer: {error}")),
                     }
-                    Err(error) => died = Some(format!("Cannot send XAML to the previewer: {error}")),
                 }
             }
         }
@@ -2606,63 +2687,233 @@ impl Main {
         }
     }
 
-    /// Keep the project-wide cache in sync with the C# text we are already
+    /// Keeps the project-wide cache in sync with the C# text we are already
     /// looking at. Providers and diagnostics both receive unsaved text.
     fn update_mvvm_cache(&mut self, doc: &EditorDocument) -> MvvmSymbols {
+        if self.mvvm.versions.get(&doc.path) == Some(&doc.version) {
+            if let Some(symbols) = self.mvvm.files.get(&doc.path) {
+                return symbols.clone();
+            }
+        }
         let symbols = scan_mvvm(&doc.text);
+        self.mvvm.versions.insert(doc.path.clone(), doc.version);
         self.mvvm.files.insert(doc.path.clone(), symbols.clone());
         symbols
     }
 
-    /// Indexes the C# files likely to hold a ViewModel for `doc` (once per
-    /// project generation). Returns the owning project for later file reads.
+    /// Indexes the C# files likely to hold the ViewModel for `doc`. Focused
+    /// candidates (matching `x:DataType` or the view name) are read on demand;
+    /// the rest of the project's ViewModel files are filled by the background
+    /// `MVVM_INDEX_TIMER` sweep, which scales to large projects.
     fn ensure_mvvm_cache(&mut self, doc: &EditorDocument) -> Option<Project> {
         let project = host::project_of(&doc.path).or_else(|| {
             host::projects()
                 .ok()
                 .and_then(|mut projects| projects.pop())
         })?;
+        let root = norm(&project.root().unwrap_or_default());
+        if !self.mvvm.root.is_empty() && !self.mvvm.root.eq_ignore_ascii_case(&root) {
+            self.mvvm.reset();
+        }
+        if self.mvvm.root.is_empty() {
+            self.mvvm.root = root;
+        }
         if let Some(generation) = project.generation().ok() {
             if self.mvvm.generation != Some(generation) {
                 self.mvvm.generation = Some(generation);
                 self.mvvm.files.clear();
-                self.mvvm.scanned = false;
+                self.mvvm.versions.clear();
+                self.mvvm.reset_documents();
             }
         }
-        if !self.mvvm.scanned {
-            let data_type = xaml_data_type(&doc.text).unwrap_or_default();
-            let stem = axaml_stem(&doc.path);
-            let mut wanted: Vec<String> = Vec::new();
-            if !data_type.is_empty() {
-                wanted.push(simple_type_name(&data_type).to_ascii_lowercase());
-            }
-            if !stem.is_empty() {
-                wanted.push(format!("{}viewmodel", stem.to_ascii_lowercase()));
-                wanted.push(stem.to_ascii_lowercase());
-            }
-            let file_limit = setting_integer(EDITOR_SCAN_FILE_LIMIT_SETTING, 300, 50, 2000) as u32;
-            let files = project.find_files("**/*.cs", file_limit).unwrap_or_default();
-            let mut selected: Vec<String> = files
+        let data_type = xaml_data_type(&doc.text).unwrap_or_default();
+        let stem_original = axaml_stem(&doc.path);
+        let stem = stem_original.to_ascii_lowercase();
+        let prepared_key = format!("{data_type}|{stem}");
+        if self.mvvm.prepared.contains(&prepared_key) {
+            return Some(project);
+        }
+        let mut wanted: Vec<String> = Vec::new();
+        let mut exact_names: Vec<String> = Vec::new();
+        if !data_type.is_empty() {
+            let simple = simple_type_name(&data_type);
+            wanted.push(simple.to_ascii_lowercase());
+            exact_names.push(simple.to_string());
+        }
+        if !stem_original.is_empty() {
+            wanted.push(format!("{stem}viewmodel"));
+            wanted.push(stem.clone());
+            exact_names.push(format!("{stem_original}ViewModel"));
+            exact_names.push(stem_original.to_string());
+        }
+        let mut selected: Vec<String> = Vec::new();
+        if self.mvvm.cs_files_loaded {
+            selected = self
+                .mvvm
+                .cs_files
                 .iter()
-                .filter(|path| {
-                    let name = base_name(path).to_ascii_lowercase();
-                    name.contains("viewmodel") || wanted.iter().any(|w| name.starts_with(w))
-                })
+                .filter(|path| wanted.iter().any(|w| base_name(path).to_ascii_lowercase().starts_with(w)))
+                .take(8)
                 .cloned()
                 .collect();
             if selected.is_empty() {
-                selected = files.into_iter().take(file_limit.min(120) as usize).collect();
+                selected = self
+                    .mvvm
+                    .candidates
+                    .iter()
+                    .filter(|path| !self.mvvm.files.contains_key(*path))
+                    .take(8)
+                    .cloned()
+                    .collect();
             }
-            for path in selected {
-                if self.mvvm.files.contains_key(&path) {
-                    continue;
+        } else {
+            // Before the background sweep finishes, targeted globs find the
+            // current view's ViewModel without listing thousands of files.
+            for name in exact_names.iter().take(3) {
+                if selected.len() >= 8 {
+                    break;
                 }
-                let text = project.read_file(&path).unwrap_or_default();
+                if let Ok(paths) = project.find_files(&format!("**/{name}.cs"), 4) {
+                    for path in paths {
+                        if !selected.contains(&path) {
+                            selected.push(path);
+                        }
+                    }
+                }
+            }
+            if selected.is_empty() {
+                if let Ok(paths) = project.find_files("**/*ViewModel*.cs", 8) {
+                    selected = paths;
+                }
+            }
+        }
+        selected.truncate(8);
+        for path in selected {
+            if self.mvvm.files.contains_key(&path) {
+                continue;
+            }
+            if let Ok(text) = project.read_file(&path) {
                 self.mvvm.files.insert(path, scan_mvvm(&text));
             }
-            self.mvvm.scanned = true;
+            if self.mvvm.files.len() > 4000 {
+                break;
+            }
         }
+        self.mvvm.prepared.insert(prepared_key);
+        self.mvvm.scanned = true;
+        self.kick_mvvm_index(&project);
         Some(project)
+    }
+
+    /// Starts or continues the background ViewModel index for `project`.
+    fn kick_mvvm_index(&mut self, project: &Project) {
+        let root = norm(&project.root().unwrap_or_default());
+        if !root.is_empty() && !self.mvvm.root.is_empty() && !self.mvvm.root.eq_ignore_ascii_case(&root) {
+            self.mvvm.reset();
+        }
+        if self.mvvm.root.is_empty() {
+            self.mvvm.root = root;
+        }
+        if let Some(generation) = project.generation().ok() {
+            if self.mvvm.generation != Some(generation) {
+                self.mvvm.generation = Some(generation);
+                self.mvvm.files.clear();
+                self.mvvm.versions.clear();
+                self.mvvm.reset_documents();
+            }
+        }
+        if self.mvvm.timer_active || self.mvvm.root.is_empty() {
+            return;
+        }
+        let more = !self.mvvm.cs_files_loaded || self.mvvm.next_candidate < self.mvvm.candidates.len();
+        if more && host::schedule(MVVM_INDEX_TIMER, 250).is_ok() {
+            self.mvvm.timer_active = true;
+        }
+    }
+
+    /// One bounded slice of the background ViewModel index: loads the project's
+    /// `.cs` file list once, then reads and scans ViewModel-like files within a
+    /// short time budget so editor providers are never blocked for long.
+    fn on_mvvm_index_timer(&mut self, ctx: &Invocation) {
+        self.mvvm.timer_active = false;
+        if self.mvvm.root.is_empty() {
+            return;
+        }
+        // Background work yields while the user is typing; editor providers
+        // and preview scheduling come first.
+        if self.editor_is_editing(250) {
+            if host::schedule(MVVM_INDEX_TIMER, 250).is_ok() {
+                self.mvvm.timer_active = true;
+            }
+            return;
+        }
+        let project = ctx
+            .project()
+            .filter(|project| norm(&project.root().unwrap_or_default()).eq_ignore_ascii_case(&self.mvvm.root))
+            .or_else(|| {
+                host::projects().ok().and_then(|projects| {
+                    projects
+                        .into_iter()
+                        .find(|project| norm(&project.root().unwrap_or_default()).eq_ignore_ascii_case(&self.mvvm.root))
+                })
+            });
+        let Some(project) = project else { return };
+        if let Some(generation) = project.generation().ok() {
+            if self.mvvm.generation != Some(generation) {
+                self.mvvm.generation = Some(generation);
+                self.mvvm.files.clear();
+                self.mvvm.versions.clear();
+                self.mvvm.reset_documents();
+            }
+        }
+        if !self.mvvm.cs_files_loaded {
+            let limit = setting_integer(
+                EDITOR_SCAN_FILE_LIMIT_SETTING,
+                EDITOR_SCAN_FILE_LIMIT_DEFAULT,
+                EDITOR_SCAN_FILE_LIMIT_MIN,
+                EDITOR_SCAN_FILE_LIMIT_MAX,
+            ) as u32;
+            match project.find_files("**/*.cs", limit) {
+                Ok(files) => {
+                    self.mvvm.candidates = files
+                        .iter()
+                        .filter(|path| is_viewmodel_candidate(path))
+                        .cloned()
+                        .collect();
+                    self.mvvm.cs_files = files;
+                    self.mvvm.cs_files_loaded = true;
+                    self.mvvm.next_candidate = 0;
+                }
+                Err(_) => {
+                    self.mvvm.cs_files.clear();
+                    self.mvvm.candidates.clear();
+                    self.mvvm.cs_files_loaded = true;
+                    self.mvvm.next_candidate = 0;
+                }
+            }
+        }
+        let started = Instant::now();
+        let budget = Duration::from_millis(35);
+        while self.mvvm.next_candidate < self.mvvm.candidates.len() {
+            if started.elapsed() >= budget {
+                break;
+            }
+            let path = self.mvvm.candidates[self.mvvm.next_candidate].clone();
+            self.mvvm.next_candidate += 1;
+            if self.mvvm.files.contains_key(&path) {
+                continue;
+            }
+            if let Ok(text) = project.read_file(&path) {
+                self.mvvm.files.insert(path, scan_mvvm(&text));
+                if self.mvvm.files.len() > 4000 {
+                    break;
+                }
+            }
+        }
+        let more = !self.mvvm.cs_files_loaded || self.mvvm.next_candidate < self.mvvm.candidates.len();
+        if more && host::schedule(MVVM_INDEX_TIMER, 250).is_ok() {
+            self.mvvm.timer_active = true;
+        }
     }
 
     fn cached_mvvm_members(&self) -> impl Iterator<Item = &MvvmMember> {
@@ -3930,6 +4181,25 @@ impl Providers for Main {
         }
     }
 
+    fn completion_list(
+        &mut self,
+        doc: &EditorDocument,
+        at: Position,
+        trigger: Option<&str>,
+    ) -> CompletionList {
+        let items = self.completion(doc, at, trigger);
+        // Attribute names and enum/boolean values are provided completely by
+        // this plugin. Saying so lets the host skip the slower language-server
+        // round-trip for the following keystrokes in the same word.
+        let dynamic = matches!(doc.language.as_str(), "axaml" | "xaml")
+            && !items.is_empty()
+            && text::offset(&doc.text, at).is_some_and(|offset| {
+                xaml_values::complete(&doc.text, offset).is_some()
+                    || xaml_values::is_attribute_name(&doc.text, offset)
+            });
+        CompletionList { items, incomplete: dynamic }
+    }
+
     fn code_actions(&mut self, doc: &EditorDocument, selection: Range) -> Vec<openidea_plugin::providers::CodeAction> {
         self.observe_document_version(&doc.path, doc.version);
         if !matches!(doc.language.as_str(), "axaml" | "xaml") {
@@ -3971,8 +4241,16 @@ impl DiagnosticsProvider for Main {
 
 impl Plugin for Main {
     fn activate(&mut self, ctx: &Context) -> Result<(), Error> {
+        // Parse the embedded Avalonia control schema (warmed for instant
+        // completion/diagnostics) and start the background ViewModel index.
+        axaml_diagnostics::warm_schema();
         self.decompile_index = load_decompile_index();
         self.preview_disabled = !preview_enabled();
+        if let Ok(projects) = host::projects() {
+            if let Some(project) = projects.first() {
+                self.kick_mvvm_index(project);
+            }
+        }
         // Follow the focused/previewed document and the preview setting. Subscribing
         // is best-effort so an older host without some event kinds still works.
         for kind in [
@@ -4030,6 +4308,9 @@ impl Plugin for Main {
                     let key = norm(root).to_ascii_lowercase();
                     self.windows.remove(&key);
                     self.sessions.remove(&key);
+                    if self.mvvm.root.eq_ignore_ascii_case(&norm(root)) {
+                        self.mvvm.reset();
+                    }
                 }
                 Event::Other { kind, data } if kind == "file-closed" => {
                     if let (Some(project), Ok(closed)) = (ctx.project(), serde_json::from_str::<String>(data)) {
@@ -4046,13 +4327,18 @@ impl Plugin for Main {
                     self.on_decompile_timer(ctx);
                 }
                 Event::Timer(id) if id == PREVIEW_IDLE_TIMER => self.reap_idle_previewers(),
+                Event::Timer(id) if id == MVVM_INDEX_TIMER => self.on_mvvm_index_timer(ctx),
                 Event::Other { kind, .. } if kind == "settings-changed" => {
                     self.mvvm.files.clear();
-                    self.mvvm.scanned = false;
+                    self.mvvm.versions.clear();
+                    self.mvvm.reset_documents();
                     if !preview_enabled() { self.enter_preview_disabled(); }
                 }
                 _ => {}
             }
+        }
+        if let Some(project) = ctx.project() {
+            self.kick_mvvm_index(&project);
         }
         self.kick_decompile_queue();
     }
@@ -4145,7 +4431,7 @@ fn forward_input_message(message: &Value) -> Result<String, Error> {
     Ok(Value::Object(fields).to_string())
 }
 
-register_plugin!(Main, views, providers, diagnostics);
+register_plugin!(Main, views, providers, diagnostics, completion_list);
 
 #[cfg(test)]
 mod tests {
@@ -4301,7 +4587,8 @@ mod tests {
             path: path.into(), language: "axaml".into(), version: 2, text: fixed.into(),
         };
         let name = fixed.find("HorizontalAlignment").unwrap() + "HorizontalAlignment".len();
-        assert!(main.completion(&doc, text::position(fixed, name), None).is_empty());
+        let attributes = main.completion(&doc, text::position(fixed, name), None);
+        assert!(attributes.iter().any(|item| item.label == "HorizontalAlignment"));
         let value = fixed.find("Center").unwrap();
         assert!(main.completion(&doc, text::position(fixed, value), None)
             .iter().any(|item| item.label == "Center"));
@@ -4804,6 +5091,49 @@ namespace Demo.Views
     }
 
     #[test]
+    fn background_mvvm_index_covers_projects_larger_than_the_old_file_limit() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+        host.set_project_root(Some("/project"));
+        for index in 0..350 {
+            host.add_file(&format!("/project/Generated/File{index:03}.cs"), "public class Other { }");
+        }
+        let vm_path = "/project/Features/Orders/OrderEntryViewModel.cs";
+        host.add_file(
+            vm_path,
+            "public partial class OrderEntryViewModel : ObservableObject {\n    [ObservableProperty]\n    private string? customerName;\n    [RelayCommand]\n    private void Save() { }\n}\n",
+        );
+        let view_path = "/project/Features/Orders/OrderEntryView.axaml";
+        let source = r#"<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:DataType="OrderEntryViewModel"><Button Command="{Binding Sa}" /></UserControl>"#;
+        host.open_editor(view_path, "axaml", source, &[]);
+        let invocation = host.invocation();
+        let mut main = Main::default();
+
+        // Focused fallback before the sweep loads the list still finds the ViewModel.
+        let doc = EditorDocument {
+            path: view_path.into(),
+            language: "axaml".into(),
+            version: 1,
+            text: source.into(),
+        };
+        let caret = text::position(source, source.find("Sa}").unwrap() + 2);
+        let items = main.completion(&doc, caret, None);
+        assert!(items.iter().any(|item| item.label == "SaveCommand"), "focused VM lookup works before indexing");
+        assert!(!main.mvvm.cs_files_loaded);
+
+        // One background slice lists every .cs file and scans ViewModel candidates.
+        let project = invocation.project().unwrap();
+        main.kick_mvvm_index(&project);
+        let timer = host.fire_timer(MVVM_INDEX_TIMER).expect("index timer armed");
+        main.handle_events(&[timer], &invocation);
+        assert!(main.mvvm.cs_files_loaded);
+        assert!(main.mvvm.cs_files.len() >= 351, "all project files are listed, not just the first 300");
+        let symbols = main.mvvm.files.get(vm_path).expect("background ViewModel indexed");
+        assert!(symbols.properties.iter().any(|member| member.name == "CustomerName"));
+        assert!(symbols.commands.iter().any(|member| member.name == "SaveCommand"));
+    }
+
+    #[test]
     fn updates_project_settings_for_case_insensitive_completion() {
         let fresh = with_case_insensitive_completion("").expect("fresh settings");
         assert!(fresh.contains("[editor.completion]"), "{fresh}");
@@ -5157,6 +5487,105 @@ namespace Avalonia.Controls
         let update = main.sessions[&key].child.poll(10_000).unwrap().stdout;
         assert!(update.contains(&format!("\"skipDesignContext\":\"{skipped_type}\"")), "{update}");
         assert_eq!(host.process_runs().len(), 1, "only evaluate project properties once");
+    }
+
+    #[test]
+    fn value_completion_marks_list_incomplete_to_skip_the_language_server() {
+        use openidea_plugin::mock::MockHost;
+        let _host = MockHost::install();
+        let source = r#"<Button HorizontalAlignment="Ce" />"#;
+        let doc = EditorDocument {
+            path: "/project/Main.axaml".into(),
+            language: "axaml".into(),
+            version: 1,
+            text: source.into(),
+        };
+        let mut main = Main::default();
+        let at = text::position(source, source.find("Ce").unwrap() + 2);
+        let list = main.completion_list(&doc, at, None);
+        assert!(list.items.iter().any(|item| item.label == "Center"));
+        assert!(list.incomplete, "typing on asks only this plugin");
+
+        let source = r#"<Button Command="{Binding Sa}" />"#;
+        let doc = EditorDocument {
+            path: "/project/Main.axaml".into(),
+            language: "axaml".into(),
+            version: 1,
+            text: source.into(),
+        };
+        let at = text::position(source, source.find("Sa}").unwrap() + 2);
+        let list = main.completion_list(&doc, at, None);
+        assert!(!list.incomplete, "binding completion keeps the language server authoritative");
+    }
+
+    #[test]
+    fn preview_holds_last_frame_while_xaml_has_errors() {
+        use openidea_plugin::{ProcessOutput, TextEdit, mock::MockHost};
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "editor.write", "process:dotnet"]);
+        host.set_project_root(Some("/project"));
+        host.add_file("/project/App.csproj", "<Project/>");
+        let path = "/project/Views/Example.axaml";
+        let valid = "<Window xmlns=\"https://github.com/avaloniaui\" Width=\"100\"/>";
+        let invalid = "<Window xmlns=\"https://github.com/avaloniaui\" Width=\"wide\"/>";
+        let fixed = "<Window xmlns=\"https://github.com/avaloniaui\" Width=\"120\"/>";
+        host.open_editor(path, "axaml", valid, &[]);
+        host.on_process("dotnet", |args, _| {
+            assert_eq!(args[0], "msbuild");
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: json!({ "Properties": {
+                    "TargetPath": "/project/bin/Debug/net10.0/App.dll",
+                    "AvaloniaPreviewerNetCoreToolPath": "/packages/Host.dll",
+                    "OutputType": "Exe"
+                }})
+                .to_string(),
+                stderr: String::new(),
+            })
+        });
+        for file in ["App.dll", "App.runtimeconfig.json", "App.deps.json"] {
+            host.add_file(&format!("/project/bin/Debug/net10.0/{file}"), "built");
+        }
+        let invocation = host.invocation();
+        let project = invocation.project().unwrap();
+        let key = project_key(&project);
+        let mut main = Main::default();
+        let page = PreviewPage("test");
+        main.poll_preview(&invocation, &key, &project, path, &page);
+        let session = main.sessions.get_mut(&key).expect("session started");
+        assert_eq!(session.version, Some(1));
+        session.waiting_since = None;
+
+        let editor = invocation.editor().unwrap();
+        let range = Range::new(Position::new(0, 0), text::position(valid, valid.len()));
+        editor
+            .apply_edits(1, &[TextEdit { range, text: invalid.into() }])
+            .unwrap();
+        main.recent_documents
+            .insert(path.to_string(), (2, Instant::now() - Duration::from_secs(5)));
+        main.last_editor_activity = Some(Instant::now() - Duration::from_secs(5));
+        main.sessions.get_mut(&key).unwrap().pending_edit = Some((2, Instant::now() - Duration::from_secs(5)));
+        main.poll_preview(&host.invocation(), &key, &project, path, &page);
+        let session = main.sessions.get(&key).unwrap();
+        assert_eq!(session.version, Some(1), "invalid XAML must not reach the previewer");
+        assert!(session.blocked_edit.is_some());
+        assert!(host.view_messages().iter().any(|(_, text)| {
+            serde_json::from_str::<Value>(text).is_ok_and(|message| {
+                message["op"] == "status" && message["text"].as_str().is_some_and(|text| text.contains("Fix XAML errors"))
+            })
+        }));
+
+        let invalid_range = Range::new(Position::new(0, 0), text::position(invalid, invalid.len()));
+        editor
+            .apply_edits(2, &[TextEdit { range: invalid_range, text: fixed.into() }])
+            .unwrap();
+        main.recent_documents
+            .insert(path.to_string(), (3, Instant::now() - Duration::from_secs(5)));
+        main.last_editor_activity = Some(Instant::now() - Duration::from_secs(5));
+        main.sessions.get_mut(&key).unwrap().pending_edit = Some((3, Instant::now() - Duration::from_secs(5)));
+        main.poll_preview(&host.invocation(), &key, &project, path, &page);
+        let session = main.sessions.get(&key).unwrap();
+        assert_eq!(session.version, Some(3), "valid XAML renders again automatically");
+        assert!(session.blocked_edit.is_none());
     }
 
     #[test]

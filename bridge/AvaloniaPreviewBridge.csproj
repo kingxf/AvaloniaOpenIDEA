@@ -18,4 +18,8 @@
     <PackageReference Include="Avalonia.Remote.Protocol" Version="12.2.2" />
   </ItemGroup>
 
+  <ItemGroup>
+    <EmbeddedResource Include="AvaloniaDesignHostShim.dll" LogicalName="AvaloniaDesignHostShim.dll" />
+  </ItemGroup>
+
 </Project>

@@ -179,6 +179,9 @@
 
   var pollMs = 70;
   var idlePollMs = 750;
+  var rendering = true;
+  var lastFrameAt = 0;
+  var lastInputAt = 0;
   var pollTimer = null;
   var pollInFlight = false;
   var pollFallback = null;
@@ -216,6 +219,11 @@
   var hasFrame = false;
 
   function send(obj) {
+    if (obj.op === "input") {
+      var now = Date.now();
+      if (!pollInFlight && now - lastInputAt >= 400) schedulePoll(0);
+      lastInputAt = now;
+    }
     obj.client = client;
     try { api.postMessage(JSON.stringify(obj)); } catch (e) { /* view is going away */ }
   }
@@ -247,7 +255,9 @@
   // While the preview is switched off the page stays mounted and polls slowly,
   // so turning the setting back on resumes the preview without reopening it.
   function pollInterval() {
-    return previewDisabled || waitingForBuild || previewFailed ? idlePollMs : pollMs;
+    if (previewDisabled || waitingForBuild || previewFailed) return idlePollMs;
+    if (rendering || Date.now() - Math.max(lastFrameAt, lastInputAt) < 400) return pollMs;
+    return Math.max(pollMs, 250);
   }
 
   function poll() {
@@ -257,7 +267,7 @@
     clearTimeout(pollFallback);
     pollFallback = setTimeout(function () {
       pollInFlight = false;
-      schedulePoll(40);
+      schedulePoll(pollInterval());
     }, 1500);
   }
 
@@ -650,6 +660,7 @@
         setStatus(tr("Rendering…", "正在渲染…"), "busy");
         break;
       case "pong":
+        rendering = msg.rendering === true;
         if (Number.isInteger(msg.pollIntervalMs)) pollMs = msg.pollIntervalMs;
         if (Number.isInteger(msg.backgroundPollIntervalMs)) idlePollMs = msg.backgroundPollIntervalMs;
         requestPending = false;
@@ -659,6 +670,7 @@
         schedulePoll(pollInterval());
         break;
       case "frame":
+        if (!msg.cached) lastFrameAt = Date.now();
         waitingForBuild = false;
         setDisabled(false);
         previewFailed = false;

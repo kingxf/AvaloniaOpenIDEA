@@ -24,11 +24,11 @@
     },
     "preview.xamlDebounceMs": {
       "type": "integer",
-      "title": "XAML update debounce (ms)",
-      "description": "Wait this long after an AXAML edit before sending it to the running designer. Lower values update sooner but send more render requests.",
-      "default": 180,
-      "minimum": 50,
-      "maximum": 1000
+      "title": "Preview delay after typing stops (ms)",
+      "description": "Wait until AXAML edits have stopped for this long before updating the preview. Preview work is paused while you are typing so completion, diagnostics and Go to Definition stay responsive; larger values preview later but keep editing smoother.",
+      "default": 800,
+      "minimum": 100,
+      "maximum": 3000
     },
     "preview.outputCheckIntervalMs": {
       "type": "integer",

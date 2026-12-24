@@ -1,6 +1,6 @@
 id = "kingxf.avalonia"
 name = "Avalonia UI"
-version = "0.1.25"
+version = "0.1.29"
 description = """
 Develop Avalonia applications inside OpenIDEA: create projects from the official Avalonia templates, add Avalonia files from the New menu (User Control and Window create both `.axaml` and `.axaml.cs`), preview any `.axaml` file live beside your code, get inline AXAML checks and attribute-value completion, and lightweight CommunityToolkit.MVVM completion and validation while you type.
 
@@ -12,7 +12,7 @@ Develop Avalonia applications inside OpenIDEA: create projects from the official
 
 **New files**: right-click a folder in the Project view and choose **Avalonia › New User Control** or **Avalonia › New Window**. Both files are generated with the namespace inferred from the `.csproj` `RootNamespace` and the selected folder, just like creating a C# class. The plugin also installs the `axsg-lsp` language server automatically after startup when the .NET SDK is available.
 
-**AXAML checks, values and API documentation**: inline errors for XML syntax (AVXAML100), unknown properties or events on common Avalonia controls (AVXAML101), and invalid enum, boolean, numeric and attached-property literals (AVXAML102), with English and Simplified Chinese messages; no build is required. Toolkit command bindings such as `Command="{Binding Save}"` are warned about too. Complete common enum and boolean values inside attribute quotes, including `HorizontalAlignment`, `Orientation` and `TextWrapping`. Typing `cen` can insert `Center`; use Basic Completion (usually `Ctrl+Space`) to see all options in empty quotes. Decompiled C# includes XML documentation when it is distributed with the library, and resolving also reads NuGet packages from `obj/project.assets.json` after a restore.
+**AXAML checks, values and API documentation**: inline errors for malformed XML, unknown members and invalid property values use the current unsaved document. Enum and boolean candidates appear inside attribute quotes. Use Basic Completion in empty quotes, or apply the OpenIDEA host patch to trigger the value list automatically. Decompiled C# includes XML documentation when supplied by the library.
 
 **New project**: run **Avalonia: New Project…** inside an open folder to scaffold an Avalonia App, MVVM App or cross-platform solution with `dotnet new` and open it in a new window.
 
@@ -91,7 +91,7 @@ web = "web/index.html"
 # Fast, text-based CommunityToolkit.MVVM completion and inline validation,
 # plus Go to Definition for AXAML bindings, handlers and types.
 [[contributes.providers]]
-kinds = ["completion", "diagnostics", "definition"]
+kinds = ["completion", "diagnostics", "definition", "code-actions"]
 languages = ["axaml", "csharp"]
 
 # All Avalonia actions live in the Avalonia submenu of the Project view context menu.

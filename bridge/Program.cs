@@ -10,6 +10,7 @@
 // AvaloniaRider plugin (MIT, https://github.com/ForNeVeR/AvaloniaRider).
 
 using System.Diagnostics;
+using System.Globalization;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
@@ -42,7 +43,10 @@ internal static class Program
     private static string _framePath = "";
     private static string? _snapshotDir;
     private static IAvaloniaRemoteTransportConnection? _connection;
+    private static BsonTcpTransport? _transport;
     private static Process? _host;
+    private static string _hostAppPath = "";
+    private static bool _shimRetryUsed;
     private static string _currentXaml = "";
     private static int _frameSeq;
     private static readonly StringBuilder HostErrorTail = new();
@@ -52,6 +56,8 @@ internal static class Program
     private static bool _hasDocument;
     private static bool _frameReady;
     private static bool _designSafe;
+    /// <summary>HostApp runs the design-only shim Application because the real App.Initialize crashed.</summary>
+    private static bool _designHostShim;
     private static string? _skippedDesignContextType;
     private static double _viewportWidth = -1;
     private static double _viewportHeight = -1;
@@ -245,12 +251,12 @@ internal static class Program
 
             if (OperatingSystem.IsWindows())
                 hostApp = UseOutputSnapshot(hostApp);
+            _hostAppPath = hostApp;
 
             var port = FreePort();
-            var transport = new BsonTcpTransport();
-            transport.Listen(IPAddress.Loopback, port, OnConnected);
+            Listen(port);
 
-            StartHost(hostApp, port);
+            StartHost(hostApp, port, useShim: false);
 
             // stdin protocol from the plugin: one JSON object per line.
             string? line;
@@ -404,7 +410,35 @@ internal static class Program
         return port;
     }
 
-    private static void StartHost(string hostApp, int port)
+    private static Encoding HostConsoleEncoding()
+    {
+        if (!OperatingSystem.IsWindows())
+            return new UTF8Encoding(false);
+        try
+        {
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+            var codePage = (int)GetOEMCP();
+            if (codePage == 0)
+                codePage = 936;
+            return Encoding.GetEncoding(codePage);
+        }
+        catch
+        {
+            return Encoding.Latin1;
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern uint GetOEMCP();
+
+    private static void Listen(int port)
+    {
+        var transport = new BsonTcpTransport();
+        transport.Listen(IPAddress.Loopback, port, OnConnected);
+        _transport = transport;
+    }
+
+    private static void StartHost(string hostApp, int port, bool useShim)
     {
         var appDir = Path.GetDirectoryName(_appPath)!;
         var name = Path.GetFileNameWithoutExtension(_appPath);
@@ -423,12 +457,12 @@ internal static class Program
             UseShellExecute = false,
             CreateNoWindow = true,
         };
-        if (!OperatingSystem.IsWindows())
-        {
-            // HostApp logs are UTF-8 on Unix; decode them as such.
-            psi.StandardOutputEncoding = new UTF8Encoding(false);
-            psi.StandardErrorEncoding = new UTF8Encoding(false);
-        }
+        // HostApp is a .NET console app: on Windows it writes with the console's
+        // OEM code page (e.g. GBK / 936 on Chinese systems), while Unix uses UTF-8.
+        // Decoding Windows output as UTF-8 garbles Chinese paths and exception text.
+        var hostEncoding = HostConsoleEncoding();
+        psi.StandardOutputEncoding = hostEncoding;
+        psi.StandardErrorEncoding = hostEncoding;
         psi.ArgumentList.Add("exec");
         psi.ArgumentList.Add("--runtimeconfig");
         psi.ArgumentList.Add(runtimeConfig);
@@ -444,8 +478,21 @@ internal static class Program
         psi.ArgumentList.Add(sessionId);
         psi.ArgumentList.Add("--method");
         psi.ArgumentList.Add("avalonia-remote");
-        psi.ArgumentList.Add(_appPath);
+        string launchApp;
+        if (useShim)
+        {
+            launchApp = Path.Combine(_sessionDir, "AvaloniaDesignHostShim.dll");
+            psi.Environment["OPENIDEA_PREVIEW_REAL_APP"] = _appPath;
+        }
+        else
+        {
+            launchApp = _appPath;
+            psi.Environment.Remove("OPENIDEA_PREVIEW_REAL_APP");
+        }
+        psi.ArgumentList.Add(launchApp);
 
+        lock (HostErrorTail)
+            HostErrorTail.Clear();
         var host = new Process { StartInfo = psi };
         host.OutputDataReceived += (_, e) =>
         {
@@ -466,17 +513,72 @@ internal static class Program
         host.Start();
         host.BeginOutputReadLine();
         host.BeginErrorReadLine();
-        _ = ReportHostExit(host);
-        Log($"started host app {Path.GetFileName(hostApp)} on port {port}");
+        _ = ReportHostExit(host, useShim);
+        Log($"started {(useShim ? "design-only shim host" : "host app " + Path.GetFileName(hostApp))} on port {port}");
     }
 
-    private static async Task ReportHostExit(Process host)
+    private static async Task ReportHostExit(Process host, bool shimAttempt)
     {
         await host.WaitForExitAsync();
         string detail;
         lock (HostErrorTail)
             detail = HostErrorTail.ToString().Trim();
+        if (!shimAttempt && !_designerReady && !_shimRetryUsed && ShouldRetryWithDesignShim(detail))
+        {
+            _shimRetryUsed = true;
+            if (TryStartDesignShim(detail))
+                return;
+        }
         Emit(new { type = "host-exited", code = host.ExitCode, detail });
+    }
+
+    /// <summary>
+    /// The project's App.Initialize crashed before the designer session started
+    /// (for example Prism.CreateShell resolving a window that needs runtime
+    /// services). A design-only shim Application can still render XAML with the
+    /// project's App.axaml styles, without running the real App.Initialize.
+    /// </summary>
+    private static bool ShouldRetryWithDesignShim(string detail) =>
+        detail.Length > 0 &&
+        !detail.Contains("You must install or update .NET", StringComparison.OrdinalIgnoreCase) &&
+        (detail.Contains("Avalonia.AppBuilder.Setup", StringComparison.Ordinal) ||
+         detail.Contains("Avalonia.DesignerSupport.Remote.RemoteDesignerEntryPoint.AppInitializer", StringComparison.Ordinal) ||
+         detail.Contains("Unhandled exception.", StringComparison.Ordinal));
+
+    private static bool TryStartDesignShim(string detail)
+    {
+        try
+        {
+            var shimPath = Path.Combine(_sessionDir, "AvaloniaDesignHostShim.dll");
+            using var resource = typeof(Program).Assembly.GetManifestResourceStream("AvaloniaDesignHostShim.dll");
+            if (resource is null)
+            {
+                Log("design-only host shim resource is missing");
+                return false;
+            }
+            Directory.CreateDirectory(_sessionDir);
+            using var buffer = new MemoryStream();
+            resource.CopyTo(buffer);
+            File.WriteAllBytes(shimPath, buffer.ToArray());
+
+            Log("host application initialization failed; retrying with a design-only host (App.Initialize and Prism shell skipped)");
+            if (detail.Length > 0)
+                Log("host initialization error: " + detail.Split('\n')[0].Trim());
+            try { _connection?.Dispose(); } catch { }
+            _connection = null;
+            _designerReady = false;
+            _frameReady = false;
+            _designHostShim = true;
+            var port = FreePort();
+            Listen(port);
+            StartHost(_hostAppPath, port, useShim: true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log("could not start the design-only host: " + ex.Message);
+            return false;
+        }
     }
 
     private static void OnConnected(IAvaloniaRemoteTransportConnection connection)
@@ -546,7 +648,7 @@ internal static class Program
                 else
                 {
                     _frameReady = true;
-                    Emit(new { type = "ok", designContextType = _skippedDesignContextType, designSafe = _designSafe });
+                    Emit(new { type = "ok", designContextType = _skippedDesignContextType, designSafe = _designSafe || _designHostShim });
                     ScheduleRepaint(_loadSerial);
                 }
                 break;
@@ -740,6 +842,7 @@ internal static class Program
     private static void Shutdown()
     {
         try { _connection?.Dispose(); } catch { }
+        _transport = null;
         try
         {
             if (_host is { HasExited: false })

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod axaml_diagnostics;
+mod xaml_events;
 mod xaml_values;
 
 fn chinese_ui() -> bool {
@@ -86,12 +87,55 @@ const DECOMPILER_FILES: [(&str, &[u8]); 4] = [
 
 /// Timer event that runs queued background decompilations and auto-opens the result.
 const DECOMPILE_TIMER: &str = "decompile-poll";
-const DOCUMENTED_SOURCE_PREFIX: &str = "AvaloniaDecompiled-docs-";
+const DOCUMENTED_SOURCE_PREFIX: &str = "AvaloniaDecompiled-docs-nav-";
 
 #[derive(Clone)]
 enum DecompileKind {
     Type { name: String },
     Member { owner: String, member: String },
+    XamlType {
+        name: String,
+        assembly: Option<String>,
+        xml_namespace: Option<String>,
+        member: Option<String>,
+    },
+    Symbol(SymbolTarget),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SymbolTarget {
+    module: String,
+    mvid: String,
+    #[serde(rename = "type")]
+    owner: String,
+    token: u32,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct SymbolPosition {
+    line: u32,
+    col: u32,
+    width: u32,
+}
+
+impl SymbolPosition {
+    fn cached(self, path: String) -> CachedLocation {
+        CachedLocation { path, line: self.line, col: self.col, width: self.width }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SymbolLink {
+    from: SymbolPosition,
+    local: Option<SymbolPosition>,
+    target: Option<SymbolTarget>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SourceNavigation {
+    origin: String,
+    fingerprint: String,
+    links: Vec<SymbolLink>,
 }
 
 #[derive(Clone)]
@@ -192,6 +236,7 @@ struct MvvmSymbols {
 struct MvvmIndex {
     generation: Option<u64>,
     files: HashMap<String, MvvmSymbols>,
+    scanned: bool,
 }
 
 /// One rendered picture produced by the bridge.
@@ -286,6 +331,13 @@ struct Main {
     decompile_dirs: HashMap<String, String>,
     /// Cached symbol positions in decompiled files (`decompile-index.json`).
     decompile_index: HashMap<String, CachedLocation>,
+    /// Latest version seen for each document path and when that version was
+    /// first observed. Preview uses it to wait for a typing pause before
+    /// rendering and to avoid reading documents while editor providers run.
+    recent_documents: HashMap<String, (u64, Instant)>,
+    /// When completion, diagnostics or navigation last saw a document change.
+    /// Preview work is skipped while this is recent so typing stays responsive.
+    last_editor_activity: Option<Instant>,
 }
 
 impl Default for Main {
@@ -305,8 +357,31 @@ impl Default for Main {
             decompile_timer_active: false,
             decompile_dirs: HashMap::new(),
             decompile_index: HashMap::new(),
+            recent_documents: HashMap::new(),
+            last_editor_activity: None,
         }
     }
+}
+
+/// Minimum pause after the last edit before preview updates are sent, and the
+/// polling floor while the user is actively editing. Preview is the lowest
+/// priority: completion, diagnostics and Go to Definition must stay responsive.
+const PREVIEW_XAML_QUIET_DEFAULT_MS: u64 = 800;
+const PREVIEW_XAML_QUIET_MIN_MS: u64 = 100;
+const PREVIEW_XAML_QUIET_MAX_MS: u64 = 3000;
+const PREVIEW_EDITING_POLL_MS: u64 = 500;
+
+fn preview_quiet_ms() -> u64 {
+    setting_integer(
+        PREVIEW_XAML_DEBOUNCE_SETTING,
+        PREVIEW_XAML_QUIET_DEFAULT_MS,
+        PREVIEW_XAML_QUIET_MIN_MS,
+        PREVIEW_XAML_QUIET_MAX_MS,
+    )
+}
+
+fn preview_editing_poll_ms(poll_ms: u64) -> u64 {
+    poll_ms.max(PREVIEW_EDITING_POLL_MS)
 }
 
 /// Plugin setting (Settings › Plugins › Avalonia UI) that turns the live preview
@@ -1163,6 +1238,126 @@ fn simple_type_name(value: &str) -> String {
         .to_string()
 }
 
+const AVALONIA_XMLNS: &str = "https://github.com/avaloniaui";
+const XAML_XMLNS: &str = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+fn clr_xaml_target(uri: &str, name: &str, member: Option<&str>) -> Option<(String, DecompileKind)> {
+    let mapping = uri.strip_prefix("clr-namespace:").or_else(|| uri.strip_prefix("using:"));
+    let (name, assembly, xml_namespace) = if let Some(mapping) = mapping {
+        let (namespace, assembly) = mapping.split_once(";assembly=").unwrap_or((mapping, ""));
+        let name = if namespace.is_empty() { name.into() } else { format!("{namespace}.{name}") };
+        (name, (!assembly.is_empty()).then(|| assembly.to_string()), None)
+    } else {
+        (name.into(), None, Some(uri.to_string()))
+    };
+    let key = format!("X|{uri}|{name}|{}", member.unwrap_or_default());
+    Some((key, DecompileKind::XamlType {
+        name, assembly, xml_namespace, member: member.map(str::to_string),
+    }))
+}
+
+fn xaml_owner_target(node: roxmltree::Node<'_, '_>, owner: &str, member: Option<&str>) -> Option<(String, DecompileKind)> {
+    let (prefix, name) = owner.split_once(':').map_or((None, owner), |(prefix, name)| (Some(prefix), name));
+    if !is_xaml_identifier(name) || member.is_some_and(|name| !is_xaml_identifier(name)) { return None; }
+    let uri = node.lookup_namespace_uri(prefix);
+    match uri {
+        Some(AVALONIA_XMLNS) | None if prefix.is_none() || uri.is_some() => Some(match member {
+            Some(member) => (format!("M|{name}|{member}"), DecompileKind::Member { owner: name.into(), member: member.into() }),
+            None => (format!("T|{name}"), DecompileKind::Type { name: name.into() }),
+        }),
+        Some(uri) => clr_xaml_target(uri, name, member),
+        None => None,
+    }
+}
+
+fn is_xaml_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|ch| ch == '_' || ch.is_alphabetic()) && chars.all(is_cs_ident_char)
+}
+
+fn qualified_xaml_target(
+    node: roxmltree::Node<'_, '_>, source: &str, span: std::ops::Range<usize>, word_start: usize,
+) -> Option<(String, DecompileKind)> {
+    let raw = source.get(span.clone())?;
+    let value = raw.trim();
+    let (owner, member) = value.rsplit_once('.')?;
+    if member.contains('.') || !is_xaml_identifier(member) { return None; }
+    let start = span.start + raw.len() - raw.trim_start().len();
+    let owner_start = owner.split_once(':').map_or(start, |(prefix, _)| start + prefix.len() + 1);
+    let member_start = start + owner.len() + 1;
+    if word_start >= member_start && word_start < member_start + member.len() {
+        xaml_owner_target(node, owner, Some(member))
+    } else if word_start >= owner_start && word_start < member_start - 1 {
+        xaml_owner_target(node, owner, None)
+    } else {
+        None
+    }
+}
+
+fn axaml_attribute_definition(
+    source: &str, offset: usize, path: &str,
+) -> Option<AxamlAttributeDefinition> {
+    let document = roxmltree::Document::parse(source).ok()?;
+    let node = document.descendants().filter(|node| node.is_element() && node.range().contains(&offset)).last()?;
+    for attribute in node.attributes() {
+        let name = attribute.range_qname();
+        let value = attribute.range_value();
+        let on_name = name.contains(&offset);
+        if !on_name && !value.contains(&offset) { continue; }
+        if on_name && source[name.clone()].contains('.') {
+            return qualified_xaml_target(node, source, name, offset)
+                .map(|(key, kind)| AxamlAttributeDefinition::Decompile(key, kind));
+        }
+        if !on_name && node.tag_name().name() == "Setter"
+            && attribute.namespace().is_none() && attribute.name() == "Property"
+        {
+            return qualified_xaml_target(node, source, value, offset)
+                .map(|(key, kind)| AxamlAttributeDefinition::Decompile(key, kind));
+        }
+        let handler = attribute.value().trim();
+        if attribute.namespace().is_none() && is_xaml_identifier(handler) {
+            let class = document.root_element().attribute((XAML_XMLNS, "Class"))?;
+            let project = host::project_of(path)?;
+            return axaml_code_behind_handler(&project, path, Some(class), handler)
+                .map(AxamlAttributeDefinition::Source);
+        }
+        break;
+    }
+    None
+}
+
+enum AxamlAttributeDefinition {
+    Decompile(String, DecompileKind),
+    Source(Location),
+}
+
+fn axaml_code_behind_handler(project: &Project, path: &str, class: Option<&str>, handler: &str) -> Option<Location> {
+    let paired = format!("{path}.cs");
+    if let Some(source) = read_project_text(project, &paired) {
+        if let Some(location) = find_csharp_member(&source, &paired, handler, true) {
+            return Some(location);
+        }
+    }
+    let class = class?;
+    let (namespace, name) = class.rsplit_once('.').unwrap_or(("", class));
+    if !is_xaml_identifier(name) { return None; }
+    for glob in [format!("**/{name}.axaml.cs"), format!("**/{name}.cs"), format!("**/{name}.*.cs")] {
+        for candidate in project.find_files(&glob, 32).unwrap_or_default() {
+            if same_path(&candidate, &paired) { continue; }
+            let Some(source) = read_project_text(project, &candidate) else { continue; };
+            let source_namespace = source.lines().find_map(|line| {
+                line.trim_start().strip_prefix("namespace ").map(|value| value.split([';', '{']).next().unwrap_or_default().trim())
+            }).unwrap_or_default();
+            if source_namespace == namespace && find_csharp_type(&source, &candidate, name).is_some() {
+                if let Some(location) = find_csharp_member(&source, &candidate, handler, true) {
+                    return Some(location);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn axaml_stem(path: &str) -> String {
     let name = base_name(path);
     name.rsplit_once('.')
@@ -1301,6 +1496,9 @@ fn find_csharp_member(text: &str, path: &str, name: &str, method_only: bool) -> 
         let after = raw[pos + name.len()..].trim_start();
         if after.starts_with('(') {
             let before = raw[..pos].trim_end();
+            if method_only && before.split_whitespace().next_back() != Some("void") {
+                continue;
+            }
             if before.ends_with('.') || before.ends_with("new") || before.ends_with('=') {
                 continue;
             }
@@ -1457,166 +1655,31 @@ fn decompile_trace(message: &str) {
     let _ = host::fs::write_file(&path, &buffer);
 }
 
-fn decompiled_file_path(type_full: &str) -> Option<String> {
+fn decompile_cache_key(path: &str, symbol: &str) -> String {
+    format!("{}\n{symbol}", norm(path))
+}
+
+fn is_decompiled_source(path: &str, dir: &str) -> bool {
+    same_path(parent_dir(path), dir)
+        && base_name(path).starts_with(DOCUMENTED_SOURCE_PREFIX)
+        && base_name(path).ends_with(".cs")
+}
+
+fn source_fingerprint(source: &str) -> String {
+    let mut hash = 14695981039346656037u64;
+    let mut bytes = source.bytes().peekable();
+    while let Some(byte) = bytes.next() {
+        if byte == b'\r' && bytes.peek() == Some(&b'\n') { continue; }
+        hash = (hash ^ u64::from(byte)).wrapping_mul(1099511628211);
+    }
+    format!("{hash:016x}")
+}
+
+#[cfg(test)]
+fn decompiled_file_path(name: &str) -> Option<String> {
     let dir = host::fs::plugin_dir().ok()?;
-    let safe: String = type_full
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    Some(join(&dir, &format!("{DOCUMENTED_SOURCE_PREFIX}{safe}.cs")))
+    Some(join(&dir, &format!("{DOCUMENTED_SOURCE_PREFIX}{name}.cs")))
 }
-
-fn find_ident_token_ci(line: &str, token: &str) -> Option<usize> {
-    if token.is_empty() {
-        return None;
-    }
-    let hay = line.to_ascii_lowercase();
-    let needle = token.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(rel) = hay[from..].find(&needle) {
-        let start = from + rel;
-        let end = start + needle.len();
-        let before_ok = line[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_ident(c));
-        let after_ok = line[end..].chars().next().is_none_or(|c| !is_ident(c));
-        if before_ok && after_ok {
-            return Some(start);
-        }
-        from = end;
-    }
-    None
-}
-
-fn utf16_col(line: &str, byte_index: usize) -> u32 {
-    line[..byte_index]
-        .chars()
-        .map(|c| c.len_utf16() as u32)
-        .sum()
-}
-
-fn find_type_decl_line(lines: &[&str], short_name: &str) -> Option<(u32, u32)> {
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("//") || trimmed.starts_with('[') || trimmed.starts_with('#') {
-            continue;
-        }
-        for keyword in [" class ", " struct ", " interface ", " enum ", " record "] {
-            let Some(kw_at) = line.find(keyword) else {
-                continue;
-            };
-            let Some(pos) = find_ident_token_ci(line, short_name) else {
-                continue;
-            };
-            if pos > kw_at {
-                return Some((idx as u32, utf16_col(line, pos)));
-            }
-        }
-    }
-    None
-}
-
-fn find_member_decl_line(lines: &[&str], member: &str) -> Option<(u32, u32)> {
-    let mut best: Option<(i32, u32, u32)> = None;
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("//")
-            || trimmed.starts_with('[')
-            || trimmed.starts_with("using ")
-            || trimmed.starts_with("namespace ")
-        {
-            continue;
-        }
-        let Some(pos) = find_ident_token_ci(line, member) else {
-            continue;
-        };
-        let mut score = 0;
-        if line.contains("public ")
-            || line.contains("protected ")
-            || line.contains("internal ")
-            || line.contains("private ")
-        {
-            score += 3;
-        }
-        if line[..pos]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_whitespace)
-        {
-            score += 2;
-        }
-        let after = &line[pos + member.len()..];
-        if after.starts_with(' ')
-            || after.starts_with('(')
-            || after.starts_with('{')
-            || after.starts_with("=>")
-            || after.starts_with(';')
-            || after.starts_with('<')
-            || after.starts_with(':')
-        {
-            score += 2;
-        }
-        if line.contains("return ") || line.trim_start().starts_with("if ") || line.contains("new ")
-        {
-            score -= 3;
-        }
-        let col = utf16_col(line, pos);
-        if best.is_none_or(|(best_score, _, _)| score > best_score) {
-            best = Some((score, idx as u32, col));
-        }
-    }
-    best.map(|(_, line, col)| (line, col))
-}
-
-fn decompiled_location(
-    type_full: &str,
-    type_short: &str,
-    member: Option<&str>,
-) -> Option<Location> {
-    if type_full.contains('+') || type_full.contains('/') {
-        return None;
-    }
-    let path = decompiled_file_path(type_full)?;
-    let text = host::fs::read_file(&path).ok()?;
-    let lines: Vec<&str> = text.lines().collect();
-    let (type_line, type_col) = find_type_decl_line(&lines, type_short)?;
-    let found_member = member.and_then(|name| {
-        find_member_decl_line(&lines, name)
-            .map(|pos| (pos, name.to_string()))
-            .or_else(|| {
-                let property_field = format!("{name}Property");
-                find_member_decl_line(&lines, &property_field).map(|pos| (pos, property_field))
-            })
-    });
-    let (line, col, width) = match found_member {
-        Some(((line, col), name)) => (line, col, utf16_len(&name)),
-        None => (type_line, type_col, utf16_len(type_short)),
-    };
-    Some(Location {
-        path,
-        range: Range::new(Position::new(line, col), Position::new(line, col + width)),
-    })
-}
-
-fn generated_decompiled_type(path: &str) -> Option<String> {
-    let name = base_name(path);
-    name.strip_prefix(DOCUMENTED_SOURCE_PREFIX)
-        .and_then(|name| name.strip_suffix(".cs"))
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-}
-
-fn csharp_word_at(text: &str, offset: usize) -> Option<(usize, usize, String)> {
-    xaml_word_at(text, offset)
-}
-
 /// Parses the XAML tag name or attribute name under the caret and returns the
 /// decompilation key (`T|<Type>` or `M|<Owner>|<Member>`) and request kind.
 /// Only tag names and attribute names (`Spacing` in `Spacing="0"`) qualify;
@@ -1650,11 +1713,11 @@ fn decompiled_xaml_target(
     }
     let tag_qname = &text[name_start..name_start + name_len];
     if word_start >= name_start && word_start < name_start + name_len {
-        let short = tag_qname.rsplit(':').next().unwrap_or(tag_qname);
+        let name = tag_qname.rsplit(':').next().unwrap_or(tag_qname).to_string();
         return Some((
-            format!("T|{short}"),
+            format!("T|{name}"),
             DecompileKind::Type {
-                name: short.to_string(),
+                name,
             },
         ));
     }
@@ -1699,22 +1762,22 @@ fn decompiled_xaml_target(
         let member = &token[dot + 1..];
         let dot_abs = token_start + dot;
         if word_start + word.len() <= dot_abs {
-            let owner_short = owner.rsplit(':').next().unwrap_or(owner);
+            let owner_name = owner.rsplit(':').next().unwrap_or(owner).to_string();
             return Some((
-                format!("T|{owner_short}"),
+                format!("T|{owner_name}"),
                 DecompileKind::Type {
-                    name: owner_short.to_string(),
+                    name: owner_name,
                 },
             ));
         }
         if owner.starts_with("x:") || owner.starts_with("mc:") || owner.starts_with("d:") {
             return None;
         }
-        let owner_short = owner.rsplit(':').next().unwrap_or(owner);
+        let owner_name = owner.rsplit(':').next().unwrap_or(owner).to_string();
         return Some((
-            format!("M|{owner_short}|{member}"),
+            format!("M|{owner_name}|{member}"),
             DecompileKind::Member {
-                owner: owner_short.to_string(),
+                owner: owner_name,
                 member: member.to_string(),
             },
         ));
@@ -2111,8 +2174,33 @@ impl Main {
 
     fn on_non_axaml_editor(&mut self, project: &Project) {
         let key = project_key(project);
-        self.windows.entry(key.clone()).or_default().active_xaml = None;
-        self.stop_session(&key);
+        self.windows.entry(key).or_default().active_xaml = None;
+        self.arm_preview_idle_timer();
+    }
+
+    /// Records the newest version seen for a document. A version change after
+    /// the file was already known means the user edited it, which marks editor
+    /// activity so preview work yields until the typing pause.
+    fn observe_document_version(&mut self, path: &str, version: u64) {
+        if let Some((previous, _)) = self.recent_documents.get(path).copied() {
+            if previous == version {
+                return;
+            }
+        }
+        let changed = self.recent_documents.contains_key(path);
+        let now = Instant::now();
+        self.recent_documents.insert(path.to_string(), (version, now));
+        if changed {
+            self.last_editor_activity = Some(now);
+        }
+    }
+
+    /// True while the editor was recently modified through the provider path.
+    /// Preview polling is skipped during this window, so completion and
+    /// diagnostics always run first.
+    fn editor_is_editing(&self, quiet_ms: u64) -> bool {
+        self.last_editor_activity
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(quiet_ms))
     }
 
     fn arm_preview_idle_timer(&mut self) {
@@ -2203,6 +2291,14 @@ impl Main {
 
     fn poll_preview(&mut self, ctx: &Invocation, key: &str, project: &Project, path: &str, page: &PreviewPage) {
         if self.preview_failure(key, path).is_some() { return; }
+        match self.prepare_preview(key, project, path, page) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                self.fail_preview(key, path, json!({ "op": "failed", "stage": "start", "message": error.to_string() }));
+                return;
+            }
+        }
         let (version, text) = match ctx.editor().filter(|editor| same_path(&editor.path(), path))
             .map(|editor| editor.document().map(|doc| (doc.version, doc.text)))
             .unwrap_or_else(|| Self::read_document(project, path)) {
@@ -2212,14 +2308,9 @@ impl Main {
                 return;
             }
         };
-        match self.prepare_preview(key, project, path, page) {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                self.fail_preview(key, path, json!({ "op": "failed", "stage": "start", "message": error.to_string() }));
-                return;
-            }
-        }
+        self.observe_document_version(path, version);
+        let observed_at = self.recent_documents.get(path).map(|(_, at)| *at);
+        let quiet_ms = preview_quiet_ms();
         let rendered_path = self.sessions[key].xaml_path.clone();
         let page_switch = !same_path(&rendered_path, path);
         let path_key = preview_path_key(path);
@@ -2235,7 +2326,7 @@ impl Main {
 
             // Drain what the bridge printed since the last poll.
             let mut events: Vec<Value> = Vec::new();
-            loop {
+            for _ in 0..2 {
                 match session.child.poll(1_000_000) {
                     Ok(chunk) => {
                         if !chunk.stderr.is_empty() {
@@ -2388,10 +2479,14 @@ impl Main {
             } else if session.version == Some(version) {
                 false
             } else if let Some((_, since)) = session.pending_edit.filter(|(pending, _)| *pending == version) {
-                since.elapsed() >= Duration::from_millis(setting_integer(PREVIEW_XAML_DEBOUNCE_SETTING, 180, 50, 1000))
+                since.elapsed() >= Duration::from_millis(quiet_ms)
             } else {
-                session.pending_edit = Some((version, Instant::now()));
-                false
+                // Start the quiet window at the last observed edit rather than
+                // at this poll, so a pause that already lasted long enough
+                // renders on the first check after the pause.
+                let since = observed_at.unwrap_or_else(Instant::now);
+                session.pending_edit = Some((version, since));
+                since.elapsed() >= Duration::from_millis(quiet_ms)
             };
             if should_update && session.waiting_since.is_none() && died.is_none() && (page_switch || render_error.is_none()) {
                 let rel = rel_in_project(&session.project_dir, path);
@@ -2468,15 +2563,34 @@ impl Main {
         match op {
             "hello" | "poll" | "restart" => {
                 if op == "restart" { self.reset_preview(&key, &path); }
-                self.poll_preview(ctx, &key, &project, &path, &page);
+                let quiet_ms = preview_quiet_ms();
+                let editing = self.editor_is_editing(quiet_ms);
+                // Preview has the lowest priority: while the user is editing
+                // (completion/diagnostics observe document changes), skip all
+                // previewer work and drain it again after the typing pause.
+                if op == "restart" || !editing {
+                    self.poll_preview(ctx, &key, &project, &path, &page);
+                }
                 self.send_preview_snapshot(&key, &path, &page, false);
                 if let Some(session) = self.sessions.get_mut(&key) {
+                    // Keep the previewer alive through long typing sessions; it
+                    // resumes rendering after the pause.
                     session.last_poll = Instant::now();
                 }
                 self.arm_preview_idle_timer();
+                // poll_preview may have observed a fresh edit while starting the
+                // quiet window, so recompute the state for this reply.
+                let editing = self.editor_is_editing(quiet_ms);
+                let waiting = self.sessions.get(&key).is_some_and(|session| {
+                    session.waiting_since.is_some() || session.pending_edit.is_some()
+                });
+                let rendering = waiting && !editing;
+                let poll_ms = setting_integer(PREVIEW_POLL_INTERVAL_SETTING, 70, 50, 1000);
+                let poll_interval_ms = if editing { preview_editing_poll_ms(poll_ms) } else { poll_ms };
                 page.post(json!({
                     "op": "pong",
-                    "pollIntervalMs": setting_integer(PREVIEW_POLL_INTERVAL_SETTING, 70, 50, 1000),
+                    "rendering": rendering,
+                    "pollIntervalMs": poll_interval_ms,
                     "backgroundPollIntervalMs": setting_integer(PREVIEW_BACKGROUND_POLL_INTERVAL_SETTING, 750, 250, 5000),
                 }));
             }
@@ -2512,9 +2626,10 @@ impl Main {
             if self.mvvm.generation != Some(generation) {
                 self.mvvm.generation = Some(generation);
                 self.mvvm.files.clear();
+                self.mvvm.scanned = false;
             }
         }
-        if self.mvvm.files.is_empty() {
+        if !self.mvvm.scanned {
             let data_type = xaml_data_type(&doc.text).unwrap_or_default();
             let stem = axaml_stem(&doc.path);
             let mut wanted: Vec<String> = Vec::new();
@@ -2545,28 +2660,17 @@ impl Main {
                 let text = project.read_file(&path).unwrap_or_default();
                 self.mvvm.files.insert(path, scan_mvvm(&text));
             }
+            self.mvvm.scanned = true;
         }
         Some(project)
     }
 
-    /// Generated properties/commands of the ViewModels belonging to an AXAML
-    /// document. The first call indexes likely ViewModel files; later calls
-    /// reuse the cached result until the project generation changes.
-    fn mvvm_symbols_for_document(&mut self, doc: &EditorDocument) -> Vec<MvvmMember> {
-        self.ensure_mvvm_cache(doc);
-        let mut members = Vec::new();
-        for symbols in self.mvvm.files.values() {
-            members.extend(symbols.commands.iter().cloned());
-            members.extend(symbols.properties.iter().cloned());
-            members.extend(
-                symbols
-                    .declarations
-                    .iter()
-                    .filter(|m| !m.detail.starts_with("Method "))
-                    .cloned(),
-            );
-        }
-        members
+    fn cached_mvvm_members(&self) -> impl Iterator<Item = &MvvmMember> {
+        self.mvvm.files.values().flat_map(|symbols| {
+            symbols.commands.iter()
+                .chain(&symbols.properties)
+                .chain(symbols.declarations.iter().filter(|member| !member.detail.starts_with("Method ")))
+        })
     }
 
     fn csharp_completion(&mut self, doc: &EditorDocument, at: Position) -> Vec<CompletionItem> {
@@ -2751,6 +2855,10 @@ impl Main {
         if let Some(items) = xaml_values::complete(&doc.text, offset) {
             return items;
         }
+        let attribute_items = xaml_values::complete_attributes(&doc.text, offset);
+        if !attribute_items.is_empty() {
+            return attribute_items;
+        }
         let (start, prefix) = word_prefix(&doc.text, offset);
         let replace = range_for(&doc.text, start, offset);
         let line_start = doc.text[..offset].rfind('\n').map_or(0, |i| i + 1);
@@ -2767,12 +2875,23 @@ impl Main {
         .filter_map(|marker| line_lower.rfind(marker))
         .max();
         let in_binding = binding_start.is_some_and(|i| !line_prefix[i..].contains('}'));
-        let members = self.mvvm_symbols_for_document(doc);
+        let command_attribute = line_lower.contains("command=") || lower_prefix.starts_with("command");
+        let button_snippet = doc.text[..start].ends_with('<')
+            && "button".starts_with(&lower_prefix);
+        if !in_binding && !command_attribute && !button_snippet {
+            return Vec::new();
+        }
+        if in_binding || command_attribute {
+            self.ensure_mvvm_cache(doc);
+        }
+        let mut members = self.cached_mvvm_members();
         let mut items = Vec::new();
         let mut seen = HashSet::new();
 
         if in_binding {
-            for member in &members {
+            for member in members.filter(|member| {
+                member.name.to_ascii_lowercase().starts_with(&lower_prefix)
+            }).take(100) {
                 push_completion(
                     &mut items,
                     &mut seen,
@@ -2786,8 +2905,8 @@ impl Main {
                 );
             }
         } else {
-            if line_lower.contains("command=") || lower_prefix.starts_with("command") {
-                for member in members.iter().filter(|m| m.is_command) {
+            if command_attribute {
+                for member in self.cached_mvvm_members().filter(|member| member.is_command).take(100) {
                     let insert = format!("Command=\"{{Binding {}}}\"", member.name);
                     push_completion(
                         &mut items,
@@ -2802,9 +2921,8 @@ impl Main {
                     );
                 }
             }
-            if lower_prefix.is_empty() || "button".contains(lower_prefix.as_str()) {
+            if button_snippet {
                 let default_command = members
-                    .iter()
                     .find(|m| m.is_command)
                     .map(|m| m.name.clone())
                     .unwrap_or_else(|| "SaveCommand".to_string());
@@ -2837,11 +2955,14 @@ impl Main {
     fn axaml_diagnostics(&mut self, doc: &EditorDocument) -> Vec<Diagnostic> {
         let chinese = chinese_ui();
         let mut out = axaml_diagnostics::check(&doc.text, chinese);
-        if !out.is_empty() || !doc.text.contains("Command=") {
+        if out.iter().any(|item| item.severity == Severity::Error) {
             return out;
         }
-        let members = self.mvvm_symbols_for_document(doc);
-        let known: HashSet<String> = members.iter().map(|m| m.name.clone()).collect();
+        if !doc.text.contains("Command=") {
+            return out;
+        }
+        let members = self.cached_mvvm_members();
+        let known: HashSet<&str> = members.map(|member| member.name.as_str()).collect();
         if known.is_empty() {
             return Vec::new();
         }
@@ -2876,7 +2997,7 @@ impl Main {
                 if base.is_empty() || known.contains(expr) {
                     continue;
                 }
-                if known.contains(&format!("{base}Command")) {
+                if known.contains(format!("{base}Command").as_str()) {
                     out.push(
                         Diagnostic::new(
                             range,
@@ -2886,7 +3007,7 @@ impl Main {
                         .code("AVXAML001"),
                     );
                 }
-            } else if known.contains(&format!("{expr}Command")) {
+            } else if known.contains(format!("{expr}Command").as_str()) {
                 out.push(
                     Diagnostic::new(
                         range,
@@ -3076,6 +3197,13 @@ impl Main {
         let Some((word_start, _word_end, word)) = xaml_word_at(&doc.text, offset) else {
             return Vec::new();
         };
+        match axaml_attribute_definition(&doc.text, word_start, &doc.path) {
+            Some(AxamlAttributeDefinition::Source(location)) => return vec![location],
+            Some(AxamlAttributeDefinition::Decompile(key, kind)) => {
+                return self.request_decompile_location(key, kind, &doc.path).into_iter().collect();
+            }
+            None => {}
+        }
         let word_lower = word.to_ascii_lowercase();
         if matches!(
             word_lower.as_str(),
@@ -3113,11 +3241,10 @@ impl Main {
         let mut pending_key: Option<String> = None;
         if !in_binding {
             if let Some((key, kind)) = decompiled_xaml_target(&doc.text, word_start, &word) {
-                if let Some(cached) = self.decompile_index.get(&key) {
-                    return vec![cached.clone().into_location()];
-                }
                 pending_key = Some(key.clone());
-                let _ = self.request_decompile_location(key, kind, &doc.path);
+                if let Some(location) = self.request_decompile_location(key, kind, &doc.path) {
+                    return vec![location];
+                }
             }
         }
 
@@ -3179,92 +3306,44 @@ impl Main {
             if let Some(location) =
                 find_element_or_key(&doc.text, &doc.path, &word, is_resource_ref)
             {
-                self.cancel_pending_decompile(pending_key.take());
+                self.cancel_pending_decompile(pending_key.take(), &doc.path);
                 return vec![location];
             }
         }
 
         if let Some(location) = self.resolve_type_definition(doc, &word, project.as_ref()) {
-            self.cancel_pending_decompile(pending_key.take());
+            self.cancel_pending_decompile(pending_key.take(), &doc.path);
             return vec![location];
         }
         if let Some(location) = self.resolve_member_definition(doc, &word, project.as_ref()) {
-            self.cancel_pending_decompile(pending_key.take());
+            self.cancel_pending_decompile(pending_key.take(), &doc.path);
             return vec![location];
         }
         if let Some(location) = find_element_or_key(&doc.text, &doc.path, &word, true) {
-            self.cancel_pending_decompile(pending_key.take());
+            self.cancel_pending_decompile(pending_key.take(), &doc.path);
             return vec![location];
         }
         Vec::new()
     }
 
-    /// Keeps Go to Definition working after it opens a generated decompiled C# file.
-    /// The IDE's normal C# language server does not index files written in the
-    /// plugin directory, so symbols in those files are resolved locally and then
-    /// sent through the same background decompiler queue as AXAML symbols.
-    fn csharp_definition(&mut self, doc: &EditorDocument, at: Position) -> Vec<Location> {
-        let generated_type = generated_decompiled_type(&doc.path);
-        let project = host::project_of(&doc.path);
-        if let Some(project) = project.as_ref() {
-            if let Ok(locations) = project.lsp_definition(&doc.path, at) {
-                if !locations.is_empty() { return locations; }
-            }
-        }
-        let Some(offset) = text::offset(&doc.text, at) else { return Vec::new(); };
-        let Some((word_start, word_end, word)) = csharp_word_at(&doc.text, offset) else { return Vec::new(); };
-        let lines: Vec<&str> = doc.text.lines().collect();
-        let line_index = doc.text[..word_start].bytes().filter(|byte| *byte == b'\n').count();
-        let line = lines.get(line_index).copied().unwrap_or_default();
-        let line_start = doc.text[..word_start].rfind('\n').map_or(0, |index| index + 1);
-        let line_end = doc.text[word_start..]
-            .find('\n')
-            .map_or(doc.text.len(), |index| word_start + index);
-        let word_col = utf16_col(line, word_start.saturating_sub(line_start));
+    fn decompiled_definition(&mut self, doc: &EditorDocument, at: Position) -> Option<Location> {
+        let dir = host::fs::plugin_dir().ok()?;
+        if !is_decompiled_source(&doc.path, &dir) { return None; }
+        let contents = host::fs::read_file(&format!("{}.links.json", doc.path)).ok()?;
+        let navigation: SourceNavigation = serde_json::from_str(&contents).ok()?;
+        if navigation.fingerprint != source_fingerprint(&doc.text) { return None; }
 
-        if let Some(type_name) = generated_type {
-            if word == type_name.rsplit('.').next().unwrap_or(&type_name) {
-                if let Some((line, col)) = find_type_decl_line(&lines, &word) {
-                    return vec![Location {
-                        path: doc.path.clone(),
-                        range: Range::new(Position::new(line, col), Position::new(line, col + utf16_len(&word))),
-                    }];
-                }
-            }
-            let prefix = &doc.text[line_start..word_start];
-            let suffix = &doc.text[word_end..line_end];
-            let owner = prefix
-                .trim_end()
-                .strip_suffix('.')
-                .and_then(|left| left.rsplit(|ch: char| !is_ident(ch)).next())
-                .filter(|name| !name.is_empty() && *name != "this")
-                .map(str::to_string)
-                .unwrap_or_else(|| type_name.rsplit('.').next().unwrap_or(&type_name).to_string());
-            let before = &line[..word_start.saturating_sub(line_start)];
-            let is_type_reference = before.contains("new ")
-                || before.trim_end().ends_with(':')
-                || before.trim_end().ends_with('<')
-                || (suffix.trim_start().chars().next().is_some_and(is_ident)
-                    && before.trim_end().split_whitespace().count() <= 2);
-            if prefix.trim_end().ends_with("using") {
-                return Vec::new();
-            }
-            let (key, kind) = if is_type_reference {
-                (format!("T|{word}"), DecompileKind::Type { name: word.clone() })
-            } else {
-                (
-                    format!("M|{owner}|{word}"),
-                    DecompileKind::Member { owner, member: word.clone() },
-                )
-            };
-            if let Some(cached) = self.decompile_index.get(&key) {
-                return vec![cached.clone().into_location()];
-            }
-            let _ = self.request_decompile_location(key, kind, &doc.path);
+        let link = navigation.links.iter().find(|link| {
+            link.from.line == at.line && at.character >= link.from.col
+                && at.character < link.from.col.saturating_add(link.from.width)
+        })?;
+        if let Some(local) = link.local {
+            return Some(local.cached(doc.path.clone()).into_location());
         }
-        Vec::new()
+        let target = link.target.clone()?;
+        let key = format!("S|{}|{}|{:08x}", target.owner, target.mvid, target.token);
+        self.request_decompile_location(key, DecompileKind::Symbol(target), &navigation.origin)
     }
-
     fn resolve_member_definition(
         &self,
         doc: &EditorDocument,
@@ -3446,13 +3525,15 @@ impl Main {
         kind: DecompileKind,
         doc_path: &str,
     ) -> Option<Location> {
-        if let Some(cached) = self.decompile_index.get(&key) {
+        if let Some(cached) = self.decompile_index.get(&decompile_cache_key(doc_path, &key)).filter(|location| {
+            host::fs::stat(&location.path).is_ok_and(|stat| stat.kind == FileKind::File)
+        }) {
             return Some(cached.clone().into_location());
         }
         if self
             .pending_decompiles
             .iter()
-            .any(|request| request.key == key)
+            .any(|request| request.key == key && same_path(&request.doc_path, doc_path))
         {
             return None;
         }
@@ -3485,10 +3566,10 @@ impl Main {
     }
 
     /// Drops a queue entry whose symbol was resolved locally after all.
-    fn cancel_pending_decompile(&mut self, key: Option<String>) {
+    fn cancel_pending_decompile(&mut self, key: Option<String>, doc_path: &str) {
         let Some(key) = key else { return };
         let before = self.pending_decompiles.len();
-        self.pending_decompiles.retain(|request| request.key != key);
+        self.pending_decompiles.retain(|request| request.key != key || !same_path(&request.doc_path, doc_path));
         if self.pending_decompiles.len() != before {
             decompile_trace(&format!("cancelled {key} (resolved locally)"));
         }
@@ -3520,7 +3601,19 @@ impl Main {
             self.pending_decompiles.remove(0);
             return;
         };
-        let Ok(csproj) = find_csproj(&project, &request.doc_path) else {
+        let project_file = if matches!(&request.kind, DecompileKind::Symbol(_)) {
+            (request.doc_path.to_ascii_lowercase().ends_with(".csproj")
+                && project.stat(&request.doc_path).is_ok_and(|stat| stat.kind == FileKind::File))
+                .then(|| request.doc_path.clone())
+        } else {
+            find_csproj(&project, &request.doc_path).ok()
+        };
+        let Some(csproj) = project_file else {
+            host::notify(NotificationLevel::Warning, "Avalonia Go to Definition", &if chinese_ui() {
+                "找不到反编译源码对应的项目。请从原 AXAML 重新跳转。"
+            } else {
+                "The project for this decompiled source is unavailable. Reopen it from the original AXAML."
+            });
             self.pending_decompiles.remove(0);
             return;
         };
@@ -3540,8 +3633,10 @@ impl Main {
         }
         let helper = join(&plugin_dir, "AvaloniaDecompiler.dll");
         let (type_name, member) = match &request.kind {
-            DecompileKind::Type { name } => (name.clone(), None),
-            DecompileKind::Member { owner, member } => (owner.clone(), Some(member.clone())),
+            DecompileKind::Type { name } => (name.as_str(), None),
+            DecompileKind::Member { owner, member } => (owner.as_str(), Some(member.as_str())),
+            DecompileKind::XamlType { name, member, .. } => (name.as_str(), member.as_deref()),
+            DecompileKind::Symbol(target) => (target.owner.as_str(), None),
         };
         let mut command = Command::new("dotnet").args([
             helper.as_str(),
@@ -3553,11 +3648,25 @@ impl Main {
             target_framework.as_str(),
             "--out-dir",
             plugin_dir.as_str(),
-            "--type",
-            type_name.as_str(),
+            "--origin",
+            csproj.as_str(),
         ]);
-        if let Some(member) = &member {
-            command = command.arg("--member").arg(member.as_str());
+        match &request.kind {
+            DecompileKind::Symbol(target) => {
+                command = command.arg("--target").arg(&serde_json::to_string(target).unwrap_or_default());
+            }
+            _ => command = command.arg("--type").arg(type_name),
+        }
+        if let Some(member) = member {
+            command = command.arg("--member").arg(member);
+        }
+        if let DecompileKind::XamlType { assembly, xml_namespace, .. } = &request.kind {
+            if let Some(assembly) = assembly {
+                command = command.arg("--assembly").arg(assembly);
+            }
+            if let Some(xml_namespace) = xml_namespace {
+                command = command.arg("--xmlns").arg(xml_namespace);
+            }
         }
         decompile_trace(&format!(
             "running {} (member {:?}) from {} (window={})",
@@ -3602,33 +3711,11 @@ impl Main {
                     );
                     return;
                 }
-                let Some(full_type) = response.get("fullType").and_then(Value::as_str) else {
-                    return;
-                };
-                let type_short = full_type.rsplit('.').next().unwrap_or(full_type);
-                let Some(mut location) =
-                    decompiled_location(full_type, type_short, member.as_deref())
-                else {
-                    decompile_trace(&format!(
-                        "{}: symbols not found in {type_short} decompiled source",
-                        request.key
-                    ));
-                    return;
-                };
-                if let Some(file) = response.get("file").and_then(Value::as_str) {
-                    location.path = file.to_string();
-                }
-                let cached = CachedLocation {
-                    path: location.path.clone(),
-                    line: location.range.start.line,
-                    col: location.range.start.character,
-                    width: location
-                        .range
-                        .end
-                        .character
-                        .saturating_sub(location.range.start.character),
-                };
-                self.decompile_index.insert(request.key.clone(), cached);
+                let Some(file) = response["file"].as_str().filter(|file| is_decompiled_source(file, &plugin_dir)) else { return; };
+                let Ok(position) = serde_json::from_value::<SymbolPosition>(response["position"].clone()) else { return; };
+                let cached = position.cached(file.to_string());
+                let location = cached.clone().into_location();
+                self.decompile_index.insert(decompile_cache_key(&request.doc_path, &request.key), cached);
                 self.save_decompile_index();
                 match host::open_location(
                     &location.path,
@@ -3835,6 +3922,7 @@ impl Providers for Main {
         at: Position,
         _trigger: Option<&str>,
     ) -> Vec<CompletionItem> {
+        self.observe_document_version(&doc.path, doc.version);
         match doc.language.as_str() {
             "csharp" | "cs" => self.csharp_completion(doc, at),
             "axaml" | "xaml" => self.axaml_completion(doc, at),
@@ -3842,10 +3930,26 @@ impl Providers for Main {
         }
     }
 
+    fn code_actions(&mut self, doc: &EditorDocument, selection: Range) -> Vec<openidea_plugin::providers::CodeAction> {
+        self.observe_document_version(&doc.path, doc.version);
+        if !matches!(doc.language.as_str(), "axaml" | "xaml") {
+            return Vec::new();
+        }
+        xaml_events::action(doc, selection).into_iter().collect()
+    }
+
+    fn resolve_code_action(
+        &mut self, doc: &EditorDocument, action: openidea_plugin::providers::CodeAction,
+    ) -> Result<openidea_plugin::providers::CodeAction, Error> {
+        self.observe_document_version(&doc.path, doc.version);
+        xaml_events::resolve(doc, action)
+    }
+
     fn definition(&mut self, doc: &EditorDocument, at: Position) -> Vec<Location> {
+        self.observe_document_version(&doc.path, doc.version);
         match doc.language.as_str() {
             "axaml" | "xaml" => self.axaml_definition(doc, at),
-            "csharp" | "cs" => self.csharp_definition(doc, at),
+            "csharp" | "cs" => self.decompiled_definition(doc, at).into_iter().collect(),
             _ => Vec::new(),
         }
     }
@@ -3853,6 +3957,7 @@ impl Providers for Main {
 
 impl DiagnosticsProvider for Main {
     fn diagnostics(&mut self, doc: &EditorDocument) -> Vec<Diagnostic> {
+        self.observe_document_version(&doc.path, doc.version);
         match doc.language.as_str() {
             "csharp" | "cs" => {
                 let _ = self.update_mvvm_cache(doc);
@@ -3943,6 +4048,7 @@ impl Plugin for Main {
                 Event::Timer(id) if id == PREVIEW_IDLE_TIMER => self.reap_idle_previewers(),
                 Event::Other { kind, .. } if kind == "settings-changed" => {
                     self.mvvm.files.clear();
+                    self.mvvm.scanned = false;
                     if !preview_enabled() { self.enter_preview_disabled(); }
                 }
                 _ => {}
@@ -4062,13 +4168,91 @@ mod tests {
     fn numeric_settings_use_defaults_and_clamp_to_supported_ranges() {
         use openidea_plugin::mock::MockHost;
         let host = MockHost::install();
-        assert_eq!(setting_integer("preview.xamlDebounceMs", 180, 50, 1000), 180);
+        assert_eq!(
+            setting_integer("preview.xamlDebounceMs", 800, 100, 3000),
+            800
+        );
         host.set_setting("preview.xamlDebounceMs", "25");
-        assert_eq!(setting_integer("preview.xamlDebounceMs", 180, 50, 1000), 50);
+        assert_eq!(
+            setting_integer("preview.xamlDebounceMs", 800, 100, 3000),
+            100
+        );
         host.set_setting("preview.xamlDebounceMs", "250");
-        assert_eq!(setting_integer("preview.xamlDebounceMs", 180, 50, 1000), 250);
+        assert_eq!(
+            setting_integer("preview.xamlDebounceMs", 800, 100, 3000),
+            250
+        );
         host.set_setting("preview.xamlDebounceMs", "5000");
-        assert_eq!(setting_integer("preview.xamlDebounceMs", 180, 50, 1000), 1000);
+        assert_eq!(
+            setting_integer("preview.xamlDebounceMs", 800, 100, 3000),
+            3000
+        );
+    }
+
+    #[test]
+    fn preview_yields_to_editor_typing_until_a_pause() {
+        use openidea_plugin::{ProcessOutput, mock::MockHost};
+        let host = MockHost::install()
+            .with_capabilities(&["project.read", "editor.read", "process:dotnet"]);
+        host.set_project_root(Some("/project"));
+        host.add_file("/project/App.csproj", "<Project/>");
+        let path = "/project/Views/Example.axaml";
+        host.open_editor(path, "axaml", "<Window/>", &[]);
+        host.on_process("dotnet", |args, _| {
+            assert_eq!(args[0], "msbuild");
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: json!({ "Properties": {
+                    "TargetPath": "/project/bin/Debug/net10.0/App.dll",
+                    "AvaloniaPreviewerNetCoreToolPath": "/packages/Avalonia.Designer.HostApp.dll",
+                    "OutputType": "Exe"
+                }})
+                .to_string(),
+                stderr: String::new(),
+            })
+        });
+        let invocation = host.invocation();
+        let mut main = Main::default();
+
+        // Seeing a document for the first time is opening a file, not typing.
+        let doc = EditorDocument {
+            path: path.into(),
+            language: "axaml".into(),
+            version: 1,
+            text: "<Window/>".into(),
+        };
+        main.diagnostics(&doc);
+        assert!(!main.editor_is_editing(preview_quiet_ms()));
+
+        // A new document version marks editor activity.
+        let edited = EditorDocument {
+            version: 2,
+            text: "<Window Width=\"10\"/>".into(),
+            ..doc
+        };
+        main.diagnostics(&edited);
+        assert!(main.editor_is_editing(preview_quiet_ms()));
+
+        // Polling while editing skips previewer work and slows the page down.
+        let poll = || ViewEvent::Message(r#"{"client":"test","op":"poll"}"#.into());
+        main.handle(PREVIEW_EDITOR_ID, poll(), &invocation).unwrap();
+        let messages = host.view_messages();
+        let pong: Value = serde_json::from_str(&messages.last().unwrap().1).unwrap();
+        assert_eq!(pong["op"], "pong");
+        assert!(pong["pollIntervalMs"].as_u64().unwrap() >= PREVIEW_EDITING_POLL_MS);
+        assert!(!pong["rendering"].as_bool().unwrap());
+        assert!(host.process_runs().is_empty(), "no preview work while typing");
+        assert!(!messages
+            .iter()
+            .any(|(_, text)| text.contains("waiting-build") || text.contains("\"failed\"")));
+
+        // Once the typing pause passes, preview setup runs again.
+        main.last_editor_activity = Some(Instant::now() - Duration::from_secs(5));
+        main.handle(PREVIEW_EDITOR_ID, poll(), &invocation).unwrap();
+        assert_eq!(host.process_runs().len(), 1);
+        assert!(host.view_messages().iter().any(|(_, text)| {
+            serde_json::from_str::<Value>(text).is_ok_and(|m| m["op"] == "waiting-build")
+        }));
     }
 
     #[test]
@@ -4089,6 +4273,39 @@ mod tests {
         host.refresh_diagnostics(&mut plugin);
         assert!(!host.provider_diagnostics().contains_key(path));
         assert!(host.process_runs().is_empty());
+    }
+
+    #[test]
+    fn editing_attributes_and_formatting_do_not_start_a_viewmodel_scan() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.write"]);
+        host.add_file("/project/ExampleViewModel.cs", "public class ExampleViewModel {}");
+        let path = "/project/Example.axaml";
+        let source = r#"<Button xmlns="https://github.com/avaloniaui" HorizontalAlignment="bad" Command="{Binding Save}" />"#;
+        let end = utf16_len(source);
+        host.open_editor(path, "axaml", source, &[]);
+        let mut main = Main::default();
+        host.refresh_diagnostics(&mut main);
+        assert_eq!(host.provider_diagnostics()[path][0].code.as_deref(), Some("AVXAML102"));
+
+        let fixed = "<Button xmlns=\"https://github.com/avaloniaui\"\n        HorizontalAlignment=\"Center\"\n        Command=\"{Binding Save}\" />";
+        let editor = host.invocation().editor().unwrap();
+        editor.apply_edits(1, &[openidea_plugin::TextEdit {
+            range: Range::new(Position::new(0, 0), Position::new(0, end)),
+            text: fixed.into(),
+        }]).unwrap();
+        assert_eq!(host.editor_text(), fixed);
+        host.refresh_diagnostics(&mut main);
+        assert!(!host.provider_diagnostics().contains_key(path));
+        let doc = EditorDocument {
+            path: path.into(), language: "axaml".into(), version: 2, text: fixed.into(),
+        };
+        let name = fixed.find("HorizontalAlignment").unwrap() + "HorizontalAlignment".len();
+        assert!(main.completion(&doc, text::position(fixed, name), None).is_empty());
+        let value = fixed.find("Center").unwrap();
+        assert!(main.completion(&doc, text::position(fixed, value), None)
+            .iter().any(|item| item.label == "Center"));
+        assert!(!main.mvvm.scanned);
     }
 
     #[test]
@@ -4537,6 +4754,56 @@ namespace Demo.Views
     }
 
     #[test]
+    fn lost_focus_jumps_from_event_name_and_multiline_value() {
+        let host = openidea_plugin::mock::MockHost::install();
+        let code = "namespace Demo;\npartial class Example\n{\n    void Call() { OnLostFocus(null, null); }\n    private void OnLostFocus(object? sender, EventArgs args) {}\n}";
+        host.add_file("/project/Example.axaml.cs", code);
+        let source = r#"<TextBox xmlns="https://github.com/avaloniaui"
+            xmlns:alias="http://schemas.microsoft.com/winfx/2006/xaml"
+            alias:Class="Demo.Example"
+            LostFocus=
+                'OnLostFocus' />"#;
+        let document = EditorDocument {
+            path: "/project/Example.axaml".into(), language: "axaml".into(),
+            version: 1, text: source.into(),
+        };
+        let mut main = Main::default();
+        for name in ["LostFocus=", "OnLostFocus"] {
+            let position = text::position(source, source.find(name).unwrap() + 2);
+            let locations = main.definition(&document, position);
+            assert_eq!(locations.len(), 1, "{name}");
+            assert_eq!(locations[0].path, "/project/Example.axaml.cs");
+            assert_eq!(locations[0].range.start.line, 4);
+        }
+        assert!(main.pending_decompiles.is_empty());
+    }
+
+    #[test]
+    fn setter_resolves_attached_owner_and_member_in_xml_namespace_scope() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        let source = r#"<Styles xmlns="https://github.com/avaloniaui" xmlns:ext="using:Wrong">
+          <Style Selector="AutoCompleteBox" xmlns:ext="clr-namespace:Demo.Extensions;assembly=Demo.Controls">
+            <Setter Property =
+                'ext:AutoCompleteBoxHelper.ShowAllOnOpen' Value="True"/>
+          </Style>
+        </Styles>"#;
+        let document = EditorDocument {
+            path: "/project/Styles.axaml".into(), language: "axaml".into(),
+            version: 1, text: source.into(),
+        };
+        let mut main = Main::default();
+        for (symbol, expected) in [("AutoCompleteBoxHelper", None), ("ShowAllOnOpen", Some("ShowAllOnOpen"))] {
+            let position = text::position(source, source.find(symbol).unwrap() + 2);
+            assert!(main.definition(&document, position).is_empty());
+            let request = main.pending_decompiles.pop().expect("qualified decompilation request");
+            assert!(matches!(request.kind, DecompileKind::XamlType { name, assembly, member, .. }
+                if name == "Demo.Extensions.AutoCompleteBoxHelper" && assembly.as_deref() == Some("Demo.Controls")
+                    && member.as_deref() == expected));
+            assert!(main.pending_decompiles.is_empty());
+        }
+    }
+
+    #[test]
     fn updates_project_settings_for_case_insensitive_completion() {
         let fresh = with_case_insensitive_completion("").expect("fresh settings");
         assert!(fresh.contains("[editor.completion]"), "{fresh}");
@@ -4559,16 +4826,61 @@ namespace Demo.Views
     #[test]
     fn decompiled_csharp_files_keep_following_types_and_members() {
         use openidea_plugin::mock::MockHost;
-        let _host = MockHost::install();
-        let source = r#"using Avalonia.Media;
-namespace Avalonia.Controls;
-public class ContentControl
-{
-    public IBrush Background { get; set; }
-    public void Focus() { }
-}
-"#;
-        let path = decompiled_file_path("Avalonia.Controls.ContentControl").unwrap();
+        use openidea_plugin::ProcessOutput;
+        let host = MockHost::install().with_capabilities(&["project.read", "process:dotnet"]);
+        host.set_project_root(Some("/project"));
+        let origin = "/project/Demo.csproj";
+        host.add_file(origin, "<Project/>");
+        let source = "class Button : ContentControl { void Run() { var value = 1; Use(value); } }";
+        let path = decompiled_file_path("Avalonia.Controls.Button").unwrap();
+        let second = decompiled_file_path("Avalonia.Controls.ContentControl").unwrap();
+        let second_source = "class ContentControl { public IBrush Background { get; set; } }";
+        let position = |source: &str, byte, width| {
+            let at = text::position(source, byte);
+            SymbolPosition { line: at.line, col: at.character, width }
+        };
+        let external = |owner: &str, token| SymbolTarget {
+            module: "/project/bin/Debug/net10.0/Avalonia.Controls.dll".into(),
+            mvid: "9c8ea9d2-a248-40d9-a549-11b302acfca0".into(),
+            owner: owner.into(),
+            token,
+        };
+        let write_nav = |path: &str, source, links| {
+            let nav = SourceNavigation { origin: origin.into(), fingerprint: source_fingerprint(source), links };
+            host::fs::write_file(&format!("{path}.links.json"), &serde_json::to_string(&nav).unwrap()).unwrap();
+        };
+        write_nav(&path, source, vec![
+            SymbolLink {
+                from: position(source, source.find("ContentControl").unwrap(), 14),
+                local: None,
+                target: Some(external("Avalonia.Controls.ContentControl", 0x02000001)),
+            },
+            SymbolLink {
+                from: position(source, source.rfind("value").unwrap(), 5),
+                local: Some(position(source, source.find("value").unwrap(), 5)),
+                target: None,
+            },
+        ]);
+        write_nav(&second, second_source, vec![SymbolLink {
+            from: position(second_source, second_source.find("IBrush").unwrap(), 6),
+            local: None,
+            target: Some(external("Avalonia.Media.IBrush", 0x02000002)),
+        }]);
+        let destination = second.clone();
+        host::fs::write_file(&second, second_source).unwrap();
+        host.on_process("dotnet", move |args, _| {
+            if args[0] == "msbuild" {
+                return Ok(ProcessOutput { status: Some(0), stdout: json!({ "Properties": {
+                    "TargetPath": "/project/bin/Debug/net10.0/Demo.dll"
+                }}).to_string(), stderr: String::new() });
+            }
+            let index = args.iter().position(|arg| arg == "--target").unwrap();
+            let target: SymbolTarget = serde_json::from_str(&args[index + 1]).unwrap();
+            assert_eq!(target.token, 0x02000001);
+            Ok(ProcessOutput { status: Some(0), stdout: json!({
+                "ok": true, "file": destination, "position": { "line": 0, "col": 6, "width": 14 }
+            }).to_string(), stderr: String::new() })
+        });
         let doc = EditorDocument {
             path: path.clone(),
             language: "csharp".into(),
@@ -4576,23 +4888,25 @@ public class ContentControl
             text: source.into(),
         };
         let mut main = Main::default();
-        let at = |needle: &str| text::position(source, source.find(needle).unwrap() + 1);
+        let local = main.definition(&doc, text::position(source, source.rfind("value").unwrap()));
+        assert_eq!(local[0].path, path);
+        assert_eq!(local[0].range.start, text::position(source, source.find("value").unwrap()));
+        let at = text::position(source, source.find("ContentControl").unwrap());
+        assert!(main.definition(&doc, at).is_empty());
+        main.process_pending_decompiles(&host.invocation());
+        let locations = main.definition(&doc, at);
+        assert_eq!(locations.first().map(|location| &location.path), Some(&second), "{:?}", host.logs());
+        assert_eq!(host.opened_locations(), vec![(second.clone(), 0, 6)]);
 
-        let declaration = main.definition(&doc, at("ContentControl"));
-        assert_eq!(declaration.len(), 1);
-        assert_eq!(declaration[0].path, path);
-
-        let member = main.definition(&doc, at("Background"));
-        assert!(member.is_empty());
-        assert!(main.pending_decompiles.iter().any(|request| {
-            request.key == "M|ContentControl|Background"
-        }));
-
-        let type_ref = main.definition(&doc, at("IBrush"));
-        assert!(type_ref.is_empty());
-        assert!(main.pending_decompiles.iter().any(|request| {
-            matches!(&request.kind, DecompileKind::Type { name } if name == "IBrush")
-        }));
+        let mut second_doc = EditorDocument { path: second, text: second_source.into(), ..doc };
+        let at = text::position(second_source, second_source.find("IBrush").unwrap());
+        assert!(main.pending_decompiles.is_empty());
+        assert!(main.definition(&second_doc, at).is_empty());
+        assert!(matches!(&main.pending_decompiles[0].kind, DecompileKind::Symbol(target) if target.token == 0x02000002));
+        main.pending_decompiles.clear();
+        second_doc.text.insert(0, ' ');
+        assert!(main.definition(&second_doc, at).is_empty());
+        assert!(main.pending_decompiles.is_empty(), "edited text must not use stale positions");
     }
 
     #[test]
@@ -4651,7 +4965,7 @@ namespace Avalonia.Controls
         let command_line_text = source.lines().nth(command_line as usize).unwrap();
         let command_col = (command_line_text.find(" Command {").unwrap() + 1) as u32;
         main.decompile_index.insert(
-            "T|Button".into(),
+            decompile_cache_key(&doc.path, "T|Button"),
             CachedLocation {
                 path: path.clone(),
                 line: 4,
@@ -4672,7 +4986,7 @@ namespace Avalonia.Controls
                 .any(|r| r.key == "M|Button|Command")
         );
         main.decompile_index.insert(
-            "M|Button|Command".into(),
+            decompile_cache_key(&doc.path, "M|Button|Command"),
             CachedLocation {
                 path: path.clone(),
                 line: command_line,
@@ -4888,56 +5202,6 @@ namespace Avalonia.Controls
         main.handle(PREVIEW_EDITOR_ID, hello(), &host.invocation()).unwrap();
         assert_eq!(host.view_messages().len(), count);
         assert!(host.process_runs().is_empty());
-    }
-
-    #[test]
-    fn finds_symbols_in_decompiled_source() {
-        use openidea_plugin::mock::MockHost;
-        let _host = MockHost::install();
-        let path = decompiled_file_path("Test.DecompiledWidget").unwrap();
-        let source = r#"using Avalonia.Controls;
-namespace Test
-{
-    public class DecompiledWidget : ContentControl
-    {
-        public static readonly StyledProperty<int> CountProperty = AvaloniaProperty.Register<DecompiledWidget, int>("Count");
-
-        public int Count
-        {
-            get => GetValue(CountProperty);
-            set => SetValue(CountProperty, value);
-        }
-
-        public void Focus() { }
-    }
-}
-"#;
-        host::fs::write_file(&path, source).unwrap();
-
-        let class_location =
-            decompiled_location("Test.DecompiledWidget", "DecompiledWidget", None).expect("class");
-        assert_eq!(class_location.path, path);
-        assert_eq!(class_location.range.start.line, 3);
-        assert_eq!(class_location.range.start.character, 17);
-
-        let field_location = decompiled_location(
-            "Test.DecompiledWidget",
-            "DecompiledWidget",
-            Some("CountProperty"),
-        )
-        .expect("field");
-        assert_eq!(field_location.range.start.line, 5);
-
-        let property_location =
-            decompiled_location("Test.DecompiledWidget", "DecompiledWidget", Some("Count"))
-                .expect("property");
-        assert_eq!(property_location.range.start.line, 7);
-
-        // A missing member falls back to the type declaration instead of failing the jump.
-        let fallback =
-            decompiled_location("Test.DecompiledWidget", "DecompiledWidget", Some("Missing"))
-                .expect("fallback");
-        assert_eq!(fallback.range.start.line, 3);
     }
 
     #[test]

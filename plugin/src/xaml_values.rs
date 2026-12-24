@@ -1,10 +1,12 @@
 use openidea_plugin::providers::{CompletionItem, CompletionKind};
 
-use crate::{case_matching_filter, range_for};
+use crate::{axaml_diagnostics::control_members, case_matching_filter, range_for};
 
 pub(super) fn complete(source: &str, caret: usize) -> Option<Vec<CompletionItem>> {
-    let (attribute, start, end) = quoted_attribute_at(source, caret)?;
-    let (value_type, values) = values_for_attribute(attribute)?;
+    let AttributeContext::Value { control, attribute, start, end } = attribute_at(source, caret)? else {
+        return None;
+    };
+    let (value_type, values) = property_values(control, attribute)?;
     let raw = &source[start..end];
     let value = raw.trim();
     if !value
@@ -37,6 +39,49 @@ pub(super) fn complete(source: &str, caret: usize) -> Option<Vec<CompletionItem>
             })
             .collect(),
     )
+}
+
+fn property_values(control: &str, attribute: &str) -> Option<(&'static str, Vec<&'static str>)> {
+    if let Some((kind, values)) = values_for_attribute(attribute) {
+        return Some((kind, values.to_vec()));
+    }
+    let rule = control_members(control)?.get(attribute)?;
+    let (first, _) = rule.split_once('|')?;
+    let kind = if first == "True" { "Boolean" } else { "Enum" };
+    Some((kind, rule.split('|').collect()))
+}
+
+pub(super) fn is_attribute_value(source: &str, caret: usize) -> bool {
+    matches!(attribute_at(source, caret), Some(AttributeContext::Value { .. }))
+}
+
+pub(super) fn complete_attributes(source: &str, caret: usize) -> Vec<CompletionItem> {
+    let Some(AttributeContext::Name { control, start, end, used, has_equals }) = attribute_at(source, caret) else {
+        return Vec::new();
+    };
+    let Some(members) = control_members(control) else { return Vec::new() };
+    let prefix = &source[start..caret];
+    let replace = Some(range_for(source, start, end));
+    let mut items = Vec::new();
+    for (name, rule) in members {
+        if used.contains(&name.as_str())
+            || !name.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        {
+            continue;
+        }
+        if rule.starts_with("#event:") {
+            let mut item = CompletionItem::new(name, CompletionKind::Event);
+            item.replace = replace;
+            item.filter_text = case_matching_filter(name, prefix);
+            if !has_equals {
+                item.insert_text = format!("{name}=\"$0\"");
+                item.snippet = true;
+            }
+            items.push(item);
+        }
+    }
+    items.sort_by(|left, right| left.label.cmp(&right.label));
+    items
 }
 
 pub(super) fn values_for_attribute(attribute: &str) -> Option<(&'static str, &'static [&'static str])> {
@@ -85,7 +130,12 @@ pub(super) fn values_for_attribute(attribute: &str) -> Option<(&'static str, &'s
     Some(values)
 }
 
-fn quoted_attribute_at(source: &str, caret: usize) -> Option<(&str, usize, usize)> {
+enum AttributeContext<'a> {
+    Name { control: &'a str, start: usize, end: usize, used: Vec<&'a str>, has_equals: bool },
+    Value { control: &'a str, attribute: &'a str, start: usize, end: usize },
+}
+
+fn attribute_at(source: &str, caret: usize) -> Option<AttributeContext<'_>> {
     let mut scan = 0;
     while let Some(open) = source
         .get(scan..)?
@@ -107,14 +157,26 @@ fn quoted_attribute_at(source: &str, caret: usize) -> Option<(&str, usize, usize
         if name.is_empty() {
             continue;
         }
-        while scan < caret {
+        let mut used = Vec::new();
+        while scan <= caret {
             let remaining = source[scan..].trim_start();
-            scan = source.len() - remaining.len();
+            let start = source.len() - remaining.len();
             let attribute = xml_name(remaining);
+            let end = start + attribute.len();
+            let after_name = source[end..].trim_start();
+            if scan < caret && start > scan && caret <= end {
+                return Some(AttributeContext::Name {
+                    control: name,
+                    start: start.min(caret),
+                    end: if caret < start { caret } else { end },
+                    used,
+                    has_equals: caret >= start && after_name.starts_with('='),
+                });
+            }
             if attribute.is_empty() {
+                scan = start;
                 break;
             }
-            let after_name = remaining[attribute.len()..].trim_start();
             scan = source.len() - after_name.len();
             let Some(after_equals) = after_name.strip_prefix('=') else {
                 break;
@@ -133,8 +195,9 @@ fn quoted_attribute_at(source: &str, caret: usize) -> Option<(&str, usize, usize
                 .find([quote, '<'])
                 .map_or(source.len(), |index| start + index);
             if (start..=end).contains(&caret) {
-                return Some((attribute, start, end));
+                return Some(AttributeContext::Value { control: name, attribute, start, end });
             }
+            used.push(attribute);
             scan = if source[end..].starts_with(quote) {
                 end + 1
             } else {
@@ -210,6 +273,25 @@ mod tests {
             complete_at_marker("<ListBox ScrollViewer.VerticalScrollBarVisibility=\"|\" />")
                 .unwrap();
         assert!(items.iter().any(|item| item.label == "Auto"));
+    }
+
+    #[test]
+    fn offers_events_and_waits_for_quotes_to_offer_property_values() {
+        let source = "<TextBox los />";
+        let caret = source.find("los").unwrap() + 3;
+        let items = complete_attributes(source, caret);
+        let focus = items.iter().find(|item| item.label == "LostFocus").unwrap();
+        assert_eq!(focus.kind, Some(CompletionKind::Event));
+        assert_eq!(focus.insert_text, "LostFocus=\"$0\"");
+
+        let source = "<StackPanel horizontalalignment />";
+        let caret = source.find("alignment").unwrap() + "alignment".len();
+        let items = complete_attributes(source, caret);
+        assert!(items.is_empty());
+
+        assert!(complete_at_marker("<Button ClickMode=| />").is_none());
+        let items = complete_at_marker("<Button ClickMode=\"|\" />").unwrap();
+        assert!(items.iter().any(|item| item.insert_text == "Press"));
     }
 
     #[test]

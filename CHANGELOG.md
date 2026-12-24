@@ -6,6 +6,25 @@ All notable changes to **Avalonia UI for OpenIDEA** (`kingxf.avalonia`).
 
 ---
 
+## v0.1.29 — AXAML editor performance / AXAML 编辑性能
+
+- Enum and boolean suggestions are scoped to quoted values. Idle previews poll less often. Ordinary AXAML completion and diagnostics avoid starting a ViewModel scan.
+- Preview now yields to editing: while completion, diagnostics or navigation observe document changes, preview polling is skipped and the page polls slower; XAML updates wait for a typing pause before rendering (default 800 ms, adjustable).
+- Prism/DI apps whose `App.Initialize`/`CreateShell` crashes in the designer (for example resolving a window that needs a live top level) now preview through a design-only host shim that loads the real `App.axaml` styles without running the app shell. HostApp output on Windows is decoded with the system OEM code page, so Chinese paths and error messages are no longer garbled.
+- 枚举和布尔候选仅在引号内提供。预览静止时降低轮询频率，普通 AXAML 补全和行内诊断跳过 ViewModel 磁盘扫描。
+- 预览让位于编辑：当补全、诊断或跳转观察到文档变化时，跳过预览轮询并让预览页面降低轮询频率；XAML 更新会等待停止输入一段时间后再渲染（默认 800 毫秒，可调整）。
+- Prism/依赖注入应用如果在设计器里因 `App.Initialize`/`CreateShell` 崩溃（例如解析需要真实窗口的 MainWindow），现在会改用设计期宿主 shim 预览：只加载真实 `App.axaml` 样式、不执行应用外壳初始化。Windows 下 HostApp 输出按系统 OEM 代码页解码，中文路径和错误信息不再乱码。
+
+## v0.1.28 — AXAML completion / AXAML 补全
+
+- Lists Avalonia events and offers a quick fix to generate and bind a code-behind handler. Enum and boolean choices can be selected while completing the property name or in its empty value.
+- 补全 Avalonia 事件，并通过快速修复生成和绑定后台处理方法。布尔和枚举值可在补全属性名时直接选取，也可在属性值为空时补全。
+
+## v0.1.27 — AXAML navigation / AXAML 定义跳转
+
+- Navigate from event attributes to code-behind handlers and from qualified Setter properties to ILSpy-decompiled declarations.
+- 支持从事件属性跳到后台处理方法，也支持按 XML 命名空间定位 Setter 附加属性并打开 ILSpy 反编译源码。
+
 ## v0.1.26 — Decompiled C# navigation / 反编译 C# 多层跳转
 
 - Go to Definition now remains active inside generated decompiled C# files. Types, inherited members, constructors and object references can continue resolving through additional decompiled source files until no target can be found.

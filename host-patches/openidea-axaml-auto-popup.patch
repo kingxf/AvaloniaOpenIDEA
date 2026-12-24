@@ -1,0 +1,26 @@
+diff --git a/src/editor/lsp/completionItems.ts b/src/editor/lsp/completionItems.ts
+--- a/src/editor/lsp/completionItems.ts
++++ b/src/editor/lsp/completionItems.ts
+@@ -199,4 +199,6 @@ export function triggerCharacter(before: string, language?: string): string | null {
+   const last = before.slice(-1);
++  if (language === "axaml" && /(?:^|[\s<])[\w.:-]+\s*=\s*["']$/.test(before))
++    return last;
+   if (last === ".") return before.slice(-2) === ".." ? null : ".";
+   if (last === ":")
+     return before.slice(-2) === "::" || (language === "xml" && /(?:^|\s)android:$/.test(before)) ? ":" : null;
+diff --git a/src/editor/lsp/completion.ts b/src/editor/lsp/completion.ts
+--- a/src/editor/lsp/completion.ts
++++ b/src/editor/lsp/completion.ts
+@@ -829,4 +829,12 @@
+ function runCommand(view: EditorView, item: CompletionItem, others: readonly number[] = []) {
++  if (docOf(view)?.language === "axaml" && item.command?.command !== "editor.action.triggerSuggest") {
++    const caret = view.state.selection.main.head;
++    const before = view.state.sliceDoc(Math.max(0, caret - 128), caret);
++    const quote = triggerCharacter(before, "axaml");
++    if ((quote === '"' || quote === "'") && caret < view.state.doc.length && view.state.sliceDoc(caret, caret + 1) === quote)
++      setTimeout(() => startCompletion(view), 0);
++  }
++
+   const command = item.command;
+   if (!command?.command) return;
+   const cmd = command.command;

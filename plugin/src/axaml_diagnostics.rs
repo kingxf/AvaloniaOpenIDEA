@@ -12,6 +12,12 @@ const XAML_NS: &str = "http://schemas.microsoft.com/winfx/2006/xaml";
 type ControlSchema = HashMap<String, HashMap<String, String>>;
 static SCHEMA: OnceLock<ControlSchema> = OnceLock::new();
 
+pub(super) fn control_members(control: &str) -> Option<&'static HashMap<String, String>> {
+    SCHEMA.get_or_init(|| {
+        serde_json::from_str(include_str!("axaml-schema.json")).expect("bundled Avalonia schema")
+    }).get(control)
+}
+
 pub(super) fn check(source: &str, chinese: bool) -> Vec<Diagnostic> {
     if source.trim_start_matches('\u{feff}').trim().is_empty() {
         return Vec::new();
@@ -20,16 +26,13 @@ pub(super) fn check(source: &str, chinese: bool) -> Vec<Diagnostic> {
         Ok(document) => document,
         Err(error) => return vec![syntax_error(source, error, chinese)],
     };
-    let schema = SCHEMA.get_or_init(|| {
-        serde_json::from_str(include_str!("axaml-schema.json")).expect("bundled Avalonia schema")
-    });
     let mut diagnostics = Vec::new();
     for node in document
         .descendants()
         .filter(|node| node.is_element() && node.tag_name().namespace() == Some(AVALONIA_NS))
     {
         let control = node.tag_name().name();
-        let properties = schema.get(control);
+        let properties = control_members(control);
         for attribute in node.attributes() {
             let name = attribute.name();
             let rule = match attribute.namespace() {
@@ -95,6 +98,9 @@ pub(super) fn check(source: &str, chinese: bool) -> Vec<Diagnostic> {
             }
         }
     }
+    if diagnostics.is_empty() {
+        diagnostics.extend(crate::xaml_events::diagnostics(source, &document, chinese));
+    }
     diagnostics
 }
 
@@ -110,6 +116,9 @@ fn attached_rule(name: &str) -> Option<&'static str> {
 }
 
 fn invalid_literal(name: &str, rule: &str, value: &str, chinese: bool) -> Option<String> {
+    if rule.starts_with("#event:") {
+        return None;
+    }
     if rule.is_empty() || (value.starts_with('{') && !value.starts_with("{}")) {
         return None;
     }

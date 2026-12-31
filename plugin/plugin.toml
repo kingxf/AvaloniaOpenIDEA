@@ -36,7 +36,7 @@ activation = [
 ]
 
 [capabilities]
-required = ["project.read", "project.write", "editor.read", "process:dotnet", "events"]
+required = ["project.read", "project.write", "editor.read", "process:dotnet", "events", "storage"]
 
 [capabilities.reasons]
 "project.read" = "Finds the .csproj that owns the XAML file being previewed, locates the open project for scaffolding, reads ViewModel C# files, and infers the namespace of new Avalonia files."
@@ -44,6 +44,7 @@ required = ["project.read", "project.write", "editor.read", "process:dotnet", "e
 "editor.read" = "Reads the active .axaml/C# document, including unsaved edits, for previewing and editor assistance."
 "process:dotnet" = "Evaluates MSBuild properties, runs dotnet new and Avalonia's designer previewer, and installs the XAML language server."
 "events" = "Releases preview processes when leaving AXAML, when a preview is idle, or when live preview is disabled."
+"storage" = "Remembers which launchable project (Desktop, Browser, Android, iOS) feeds the live preview in each workspace."
 
 [[contributes.commands]]
 id = "preview"

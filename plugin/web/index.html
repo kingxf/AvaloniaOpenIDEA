@@ -55,6 +55,15 @@
   button:disabled { opacity: .45; cursor: default; pointer-events: none; }
   button.primary { border-color: var(--accent); color: var(--accent); }
   button.active { border-color: var(--accent); color: var(--accent); }
+  #startup-project {
+    font: inherit; color: var(--fg); background: var(--bg);
+    border: 1px solid var(--border); border-radius: 4px;
+    padding: 2px 6px; line-height: 16px; cursor: pointer;
+    flex: 0 1 auto; max-width: 30%;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #startup-project:hover { background: var(--bg-hover); }
+  #startup-project:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
   .zoom-box { display: inline-flex; align-items: center; gap: 3px; color: var(--fg-muted); flex: 0 0 auto; }
   #zoom {
     width: 48px; font: inherit; color: var(--fg); background: var(--bg);
@@ -138,6 +147,7 @@
     <span class="spinner" id="spinner"></span>
     <span id="file" title=""></span>
     <span id="status">Starting…</span>
+    <select id="startup-project" style="display:none;" aria-label="Preview startup project" title="Preview startup project"></select>
     <button id="settings" title="Open the Avalonia preview settings">Settings</button>
     <span class="zoom-box">
       <input id="zoom" type="number" min="10" max="800" step="10" value="100"
@@ -189,6 +199,7 @@
   var zoomFitBtn = document.getElementById("zoomFit");
   var restartBtn = document.getElementById("restart");
   var settingsBtn = document.getElementById("settings");
+  var startupSel = document.getElementById("startup-project");
   var openSettingsBtn = document.getElementById("open-settings");
   var disabledBox = document.getElementById("disabled");
   var sink = document.getElementById("keysink");
@@ -213,12 +224,62 @@
   var previewDisabled = false;
   var previewFailed = false;
   var chinese = false;
+  var startupItems = [];
+  var selectedCsproj = "";
+  var startupSwitchPending = false;
 
   function tr(english, translated) { return chinese ? translated : english; }
+
+  function kindLabel(kind) {
+    var names = {
+      "Desktop": tr("Desktop", "桌面"),
+      "Browser": tr("Browser", "浏览器"),
+      "Android": "Android",
+      "Ios": "iOS",
+      "MacCatalyst": "Mac Catalyst",
+      "Other": tr("Other", "其他")
+    };
+    return names[kind] || kind || tr("Other", "其他");
+  }
+
+  // Repopulate the startup-project dropdown from the plugin's item list. The
+  // plugin re-posts the op after every change and now carries a `selected`
+  // field with its resolved choice; selection prefers that, then the page's
+  // remembered selection (selectedCsproj), then the first item — always set
+  // WITHOUT firing a change event.
+  function renderStartupProjects(msg) {
+    startupItems = (msg && msg.show === true && msg.items && msg.items.length) ? msg.items : [];
+    if (!startupItems.length) {
+      startupSel.style.display = "none";
+      return;
+    }
+    while (startupSel.options.length) startupSel.remove(0);
+    for (var i = 0; i < startupItems.length; i++) {
+      var item = startupItems[i];
+      var opt = document.createElement("option");
+      opt.value = item.csproj || "";
+      opt.textContent = (item.name || item.csproj || "") + " — " + kindLabel(item.kind);
+      startupSel.appendChild(opt);
+    }
+    var preferred = [msg ? msg.selected : null, selectedCsproj];
+    var want = null;
+    for (var c = 0; c < preferred.length && want === null; c++) {
+      for (var j = 0; j < startupItems.length; j++) {
+        if (preferred[c] && startupItems[j].csproj === preferred[c]) { want = preferred[c]; break; }
+      }
+    }
+    if (want === null) want = startupItems[0].csproj || "";
+    selectedCsproj = want;
+    startupSel.value = want;
+    startupSel.style.display = "inline-block";
+  }
 
   function updateToolbar() {
     settingsBtn.textContent = tr("Settings", "设置");
     settingsBtn.title = tr("Open the Avalonia preview settings", "打开 Avalonia 预览设置");
+    startupSel.title = tr("Preview startup project — non-Desktop projects only explain why preview waits", "预览启动项目——选择非桌面项目时仅说明预览等待的原因");
+    startupSel.setAttribute("aria-label", tr("Preview startup project", "预览启动项目"));
+    renderStartupProjects({ show: startupItems.length > 0, items: startupItems });
     openSettingsBtn.textContent = tr("Open Preview Settings", "打开预览设置");
     restartBtn.textContent = previewFailed ? tr("Retry", "重试") : tr("Restart", "重新启动");
     restartBtn.title = tr("Restart the previewer using the existing build", "使用已有构建产物重新启动预览");
@@ -685,6 +746,9 @@
         fileEl.textContent = msg.name || "";
         fileEl.title = msg.path || "";
         break;
+      case "startup-projects":
+        renderStartupProjects(msg);
+        break;
       case "disabled":
         setDisabled(true);
         break;
@@ -795,6 +859,28 @@
   }
   restartBtn.addEventListener("click", function () {
     requestPreview("restart", tr("Restarting previewer…", "正在重新启动预览…"));
+  });
+
+  // Switching the startup project pauses polling like requestPreview does, and
+  // a second change while the first is pending is ignored so it cannot
+  // double-send.
+  startupSel.addEventListener("change", function () {
+    if (startupSwitchPending) return;
+    var csproj = startupSel.value;
+    if (!csproj) return;
+    selectedCsproj = csproj;
+    startupSwitchPending = true;
+    hideError();
+    setStatus(tr("Switching preview project…", "正在切换预览项目…"), "busy");
+    clearTimeout(pollTimer);
+    clearTimeout(pollFallback);
+    pollInFlight = true;
+    send({ op: "select-startup-project", csproj: csproj });
+    pollFallback = setTimeout(function () {
+      startupSwitchPending = false;
+      pollInFlight = false;
+      schedulePoll(0);
+    }, 1500);
   });
 
   if (window.ResizeObserver) {

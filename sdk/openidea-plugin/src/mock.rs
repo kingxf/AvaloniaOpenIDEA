@@ -46,6 +46,15 @@ pub struct PickAtCall {
     pub keys: Vec<String>,
 }
 
+/// A `pick` call recorded by the mock: the offered items, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickCall {
+    pub title: String,
+    pub keys: Vec<String>,
+    pub labels: Vec<String>,
+    pub descriptions: Vec<Option<String>>,
+}
+
 /// A task the plugin began.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MockTask {
@@ -143,6 +152,7 @@ struct State {
     action_notifications: Vec<ActionNotification>,
     project_notifications: Vec<(String, ActionNotification)>,
     pick_at_calls: Vec<PickAtCall>,
+    pick_calls: Vec<PickCall>,
     message_calls: Vec<MessageCall>,
     logs: Vec<(LogLevel, String)>,
     status: BTreeMap<String, StatusItem>,
@@ -682,6 +692,11 @@ impl MockHost {
     /// Anchored `pick-at` calls, in order.
     pub fn pick_at_calls(&self) -> Vec<PickAtCall> {
         self.state.borrow().pick_at_calls.clone()
+    }
+
+    /// `pick` calls, in order: the title and every offered item.
+    pub fn pick_calls(&self) -> Vec<PickCall> {
+        self.state.borrow().pick_calls.clone()
     }
 
     pub fn logs(&self) -> Vec<(LogLevel, String)> {
@@ -1737,6 +1752,14 @@ pub mod current {
     }
 
     pub fn pick(title: &str, items: &[PickItem]) -> Result<Option<String>, Error> {
+        with(|s| {
+            s.pick_calls.push(PickCall {
+                title: title.to_owned(),
+                keys: items.iter().map(|item| item.key.clone()).collect(),
+                labels: items.iter().map(|item| item.label.clone()).collect(),
+                descriptions: items.iter().map(|item| item.description.clone()).collect(),
+            });
+        });
         let keys = pick_many(title, items)?;
         match keys {
             Some(keys) if keys.len() > 1 => Err(Error::Invalid("more than one item chosen".into())),

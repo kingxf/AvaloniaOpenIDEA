@@ -75,7 +75,8 @@
 - **界面语言**：插件设置、预览控件、占位提示和 AXAML 诊断跟随 OpenIDEA 界面语言，支持简体中文和英文。Avalonia 设计器返回的原始异常详情会保留。
 - **渲染失败后手动重试**：XAML 解析/加载错误或预览宿主崩溃后，预览会按 `.axaml` 文件分别暂停，不会在后台循环重启，也不会影响其他页面；修复问题后点击预览工具栏的 **Retry**（或运行 **Avalonia: Restart Preview**）重试。切换到另一个 `.axaml` 页面仍会自动预览。
 - **仅在 AXAML 编辑时显示预览**：离开 AXAML 后停止宿主；空闲的隐藏预览进程也会自动释放，减少内存占用。
-- **类库预览**：AXAML 属于类库时，请打开同时包含该类库和一个直接引用它的 Avalonia 桌面启动项目的工作区。插件用桌面项目启动设计器，并加载类库的 AXAML；缺少或有多个候选启动项目时会给出明确提示。
+- **类库预览**：AXAML 属于类库时，请打开同时包含该类库和一个直接引用它的 Avalonia 桌面启动项目的工作区。插件用桌面项目启动设计器，并加载类库的 AXAML；缺少候选启动项目时会给出明确提示，有多个候选时预览工具栏会出现启动项目下拉框（见下一条）。
+- **工具栏启动项目下拉框**：Avalonia 模板会产生不同形态——`avalonia.app` 和 `avalonia.mvvm` 是单个 Desktop 项目，而 `avalonia.xplat` 是一个共享类库（`.axaml` 文件在这里）加 Desktop、Browser、Android、iOS 头项目，全部引用该类库。当工作区里有多个与被预览 `.axaml` 相关的可启动项目（Exe/WinExe 可执行项目，含 WebAssembly SDK 的 xplat Browser 头项目）时，预览工具栏 **Settings 按钮左侧**会出现下拉框让你挑选启动项目；选择结果按工作区记住，候选中恰好只有一个 Desktop 项目时会静默自动选中，未做选择前面板显示「在工具栏选择预览启动项目」状态而不报错。只有 Desktop 类型的可启动项目才能驱动无窗口设计器预览——选择 Browser/Android/iOS 头项目时，预览面板会显示指向下拉框的说明提示。
 - **预览开关**：在 **Settings › Plugins › Avalonia UI** 中关闭 **Enable live preview** 会停止渲染、预览进程并清理缓存，不影响补全、诊断和跳转；原生面板仍保留并显示「预览已关闭」卡片和「打开预览设置」按钮。需要隐藏面板时选择原生编辑器的 **Editor Only**。
 - **可交互预览与缩放**：在预览中点击、拖动、滚轮、输入文字、输入法组合和键盘导航都会转发到 Avalonia 的远程输入管线（`PointerMoved/Pressed/Released`、`Scroll`、`Key`、`TextInput`），按钮、输入框、列表和命令的响应与程序实际运行时一致。点击预览区域即可获得键盘焦点，聚焦时画面外框会高亮；工具栏缩放框可输入 10%–800% 的任意比例（默认**适应窗口**，自动缩放到面板大小；点击**适应窗口**恢复自动缩放）。
 - **预览等待 XAML 有效后再刷新**：内嵌 AXAML 检查报告错误时（标签、属性名或属性值尚未输完），预览区保留上一帧正常画面并显示状态提示，不会渲染半成品；文档恢复有效后自动刷新预览。
@@ -140,9 +141,10 @@ OpenIDEA 只在安装插件包或允许链接的开发副本时询问一次这�
 ### 预览页面
 
 1. 用 OpenIDEA 打开 Avalonia 项目文件夹（确保 `dotnet restore` 能成功，或先构建一次）。
-2. 打开任意 `.axaml` 文件——预览会自动出现在代码旁边。
-3. 已有 Debug 编译产物时直接渲染；没有时会显示「等待构建产物」占位提示，在 OpenIDEA 手动构建启动项目后自动开始渲染。当前 AXAML 的未保存改动会直接发给预览器，无需重新构建；检测到构建产物被替换时会用新产物重启预览。
-4. 用 AXAML 编辑器原生工具栏的 **Editor Only / Editor and Preview / Preview Only** 切换显示。切换 AXAML 文件会复用同一个预览宿主渲染新页面，不会关闭或另开预览标签。包含上游 [PR #12444](https://github.com/l0ng-ai/openidea/pull/12444) 的 OpenIDEA 版本会按插件/编辑器记住 `kingxf.avalonia/preview` 最近一次选择，用于新打开的文件（显式选择的标签页仍优先）；旧版 0.1.62 按编辑标签页保存。
+2. 打开任意 `.axaml` 文件——预览会自动出现在代码旁边。当工作区里有多个与该页面相关的可启动项目时（例如 `.axaml` 位于共享类库、由多个头项目引用的 `avalonia.xplat` 解决方案），预览工具栏 **Settings 按钮左侧**会出现下拉框让你挑选预览所用的启动项目；选择结果按工作区记住，候选中只有一个 Desktop 项目时会自动选中。未做选择前面板显示「在工具栏选择预览启动项目」状态（"Choose the preview startup project in the toolbar"）。
+3. 预览只从 Desktop 类型的可启动项目启动。选择 Browser/Android/iOS 头项目时，预览面板会说明原因——在工具栏下拉框中改选 Desktop 项目即可继续。
+4. 已有 Debug 编译产物时直接渲染；没有时会显示「等待构建产物」占位提示，在 OpenIDEA 手动构建启动项目后自动开始渲染。当前 AXAML 的未保存改动会直接发给预览器，无需重新构建；检测到构建产物被替换时会用新产物重启预览。
+5. 用 AXAML 编辑器原生工具栏的 **Editor Only / Editor and Preview / Preview Only** 切换显示。切换 AXAML 文件会复用同一个预览宿主渲染新页面，不会关闭或另开预览标签。包含上游 [PR #12444](https://github.com/l0ng-ai/openidea/pull/12444) 的 OpenIDEA 版本会按插件/编辑器记住 `kingxf.avalonia/preview` 最近一次选择，用于新打开的文件（显式选择的标签页仍优先）；旧版 0.1.62 按编辑标签页保存。
 
 ### 获取 MVVM 补全与行内检查
 
@@ -169,6 +171,7 @@ public partial class MainViewModel : ObservableObject
 - **预览找不到 `.csproj`**：插件从 AXAML 所在目录向上查找到工作区根目录。请确保打开的工作区同时包含该 AXAML 和它所属的 `.csproj`；若仍找不到，可以直接打开包含 `.csproj` 的目录（类库还需包含引用它的桌面启动项目）。
 - **提示 "does not look like an Avalonia project"**：请引用 `Avalonia` NuGet 包并还原项目；预览器路径来自该包的 MSBuild 属性。
 - **提示 `Error during IL verification: Stack underflow at 0000: newobj`**：设计器尝试构造仅有依赖注入构造函数的视图时，可能出现此错误。桥接器仅针对这个错误尝试一次设计期回退：按命名空间识别并去掉 `x:Class`，必要时将自定义根控件换成可构造的基类。回退成功后状态栏会提示；不会执行页面后台代码，也不会修改源文件。仍无法渲染时会显示错误，须手动点 **重试**。
+- **提示「预览需要 Desktop 类型的可启动项目 — … 是 Browser。请在工具栏的下拉框中选择 Desktop 项目。」**：只有 Desktop 类型的可启动项目才能驱动无窗口设计器预览——Browser、Android、iOS 头项目没有预览面板可渲染的设计器宿主输出。在工具栏下拉框中改选 Desktop 项目即可；选择结果按工作区记住。
 - **状态栏提示 `Live · Design.DataContext skipped…`**：该设计期数据上下文的类型没有公开无参构造函数，预览只在预览副本中省略该元素；源文件和运行时 `DataContext` 不受影响。需要显示示例数据时，请提供带无参构造函数的设计期 ViewModel。
 - **Prism / 依赖注入应用：预览宿主因 `ContainerResolutionException` 或 `App.Initialize` 异常退出**：项目里的 `App.Initialize` 在设计器启动时崩溃（例如 `CreateShell()` 解析的窗口构造函数需要真实顶层窗口或运行时服务）时，桥接程序会自动用「设计期宿主」重试一次：只加载真实 `App.axaml` 的样式和资源，不执行应用外壳与依赖注入容器，预览状态栏会显示「仅预览：未执行后台代码」。有问题的 `MainWindow` 构造函数仍可能在非预览环境中运行，必要时可用 `Design.IsDesignMode` 判断。
 - **`.axaml` 里补全 / 跳转仍有缺失**：控件、属性等 XAML 元数据由外部 `axsg-lsp` 语言服务器提供，插件会在启动时有 `dotnet` 的情况下自动安装；如果安装失败，请执行 `dotnet tool install --global XamlToCSharpGenerator.LanguageServer.Tool --prerelease`，重启 OpenIDEA，并确认项目可信且已还原。绑定到 ViewModel 成员（包括 `[ObservableProperty]`/`[RelayCommand]` 生成的成员）、事件处理器、`x:Class`/`x:DataType` 类型以及 `StaticResource`/`x:Name` 引用由本插件直接解析。控件标签和属性（如 `Button`、`Command`、`Grid.Row`）会反编译到插件私有目录的 `AvaloniaDecompiled-docs-*.cs`（位置缓存在 `decompile-index.json`），解析来源为项目构建产物或 `restore` 后 `obj/project.assets.json` 中记录的 NuGet 包；首次点击某个类型需要等待后台反编译，之后立即跳转。插件还会在项目的 `.openidea/settings.toml` 中写入 `[editor.completion] matchCase = false`，让所有来源的补全都不区分大小写；如需恢复区分大小写，可在设置中改回。跳转失败时，插件数据目录里的 `decompile-trace.log` 会记录反编译步骤。

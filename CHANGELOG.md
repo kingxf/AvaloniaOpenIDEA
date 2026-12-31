@@ -6,6 +6,11 @@ All notable changes to **Avalonia UI for OpenIDEA** (`kingxf.avalonia`).
 
 ---
 
+## v0.1.30 — Toolbar startup-project dropdown / 工具栏启动项目下拉框
+
+- Workspaces with several launchable projects (executable .NET Exe/WinExe projects, including stock xplat Browser heads on the WebAssembly SDK) now offer a **startup-project dropdown in the preview toolbar**, left of **Settings**: `avalonia.xplat` solutions mix a shared library holding the `.axaml` files with Desktop, Browser, Android and iOS heads, and only the Desktop head can feed the windowless designer preview. The choice is remembered per workspace; when exactly one Desktop candidate exists among the relevant projects it is auto-selected silently, and until a choice is made the pane waits with a "Choose the preview startup project in the toolbar" status instead of erroring. The live preview starts only from a Desktop-type project — selecting a Browser/Android/iOS head shows an explanatory hint in the preview pane pointing at the dropdown.
+- 工作区存在多个可启动项目（Exe/WinExe 可执行项目，含 WebAssembly SDK 的 xplat Browser 头项目）时，预览工具栏 **Settings 按钮左侧**会出现启动项目下拉框：`avalonia.xplat` 解决方案把 `.axaml` 文件放在共享类库里，由 Desktop、Browser、Android、iOS 头项目共同引用，只有 Desktop 头项目能驱动无窗口设计器预览。选择结果按工作区记住；相关项目中恰好只有一个 Desktop 候选时静默自动选中，未做选择前面板显示「在工具栏选择预览启动项目」状态而不报错。实时预览只从 Desktop 类型项目启动——选择 Browser/Android/iOS 头项目时，预览面板会显示指向下拉框的说明提示。
+
 ## v0.1.29 — 2026-12-24 — AXAML editor performance / AXAML 编辑性能
 
 - Enum and boolean suggestions are scoped to quoted values. Idle previews poll less often. Ordinary AXAML completion and diagnostics avoid starting a ViewModel scan.

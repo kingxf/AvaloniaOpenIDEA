@@ -1,6 +1,10 @@
 use openidea_plugin::providers::{CompletionItem, CompletionKind};
 
-use crate::{axaml_diagnostics::{control_members, universal_value_rule}, case_matching_filter, range_for};
+use crate::{
+    axaml_diagnostics::{control_members, universal_value_rule},
+    completion::case_matching_filter,
+    range_for,
+};
 
 pub(super) fn complete(source: &str, caret: usize) -> Option<Vec<CompletionItem>> {
     let AttributeContext::Value { control, attribute, start, end } = attribute_at(source, caret)? else {
